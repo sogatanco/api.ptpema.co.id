@@ -721,7 +721,26 @@ class PengajuanController extends Controller
         foreach ($rb as $r) {
             unset($r->sum_rill_biaya, $r->sum_rill_tiket);
         }
+        // rincian biaya + bukti per tujuan; ?bukti=1 menambahkan isi gambar (base64) untuk dicetak di lembar realisasi
+        if ($rb->isNotEmpty() && $this->adaTabelRincianRealisasi()) {
+            $semua = DB::connection('mysql4')->table('realisasi_rincian')->whereIn('id_tujuan', $rb->pluck('id_tujuan'))
+                ->orderBy('jenis')->orderBy('urut')->get()->groupBy('id_tujuan');
+            foreach ($rb as $r) {
+                $peta = [];
+                foreach ($semua[$r->id_tujuan] ?? [] as $x) {
+                    $item = ['id' => $x->id, 'urut' => (int) $x->urut, 'keterangan' => $x->keterangan, 'jumlah' => (float) $x->jumlah, 'bukti' => $x->bukti];
+                    if ($x->bukti && $request->boolean('bukti') && preg_match('/\.(png|jpg)$/', $x->bukti) && Storage::disk('public_sppd')->exists($x->bukti)) {
+                        $item['bukti_b64'] = 'data:image/' . (str_ends_with($x->bukti, '.png') ? 'png' : 'jpeg') . ';base64,' . base64_encode(Storage::disk('public_sppd')->get($x->bukti));
+                    }
+                    $peta[$x->jenis][] = $item;
+                }
+                $r->rincian = $peta;
+            }
+        }
         $data['realisasi_biaya'] = $rb;
+        // jam berangkat/tiba -> faktor hari pertama/terakhir (master_times ketetapan SPPD ini), dipakai form realisasi untuk uang makan dan uang saku
+        $data['master_times'] = DB::connection('mysql4')->table('master_times')
+            ->where('ketetapan', Sppd::where('id', $id)->value('ketetapan'))->orderBy('start')->get(['start', 'end', 'rate_pergi', 'rate_pulang']);
         $approval = ListApproval::where('id_sppd', $id)->orderBy('step', 'ASC')->get();
         // view list_approval hanya memuat penanda tangan yang karyawan; langkah pelaksana tamu (employe_id '-') ditambahkan di sini
         // dengan nama dan jabatan pelaksana SPPD, supaya tanda tangan pemohon di dokumen tidak kosong ('undefined')
@@ -945,6 +964,147 @@ class PengajuanController extends Controller
     }
 
 
+    // ---------- Rincian biaya realisasi: tiap komponen bisa punya beberapa baris (keterangan, jumlah, bukti); total dijumlahkan otomatis ----------
+
+    /** jenis => [label, kolom total di realisasi_tujuan]; 'boarding' (boarding pass) hanya berkas tanpa jumlah */
+    private const RINCIAN_REALISASI = [
+        'tiket' => ['Tiket Pesawat', 'rill_tiket'],
+        'hotel' => ['Hotel', 'rill_hotel'],
+        't_lokal' => ['Transport Lokal', 'rill_t_lokal'],
+        't_umum' => ['Transport Umum', 'rill_t_umum'],
+        'bbm' => ['BBM', 'rill_bbm'],
+    ];
+
+    private const MAKS_BARIS_RINCIAN = 30;
+
+    /** tabel realisasi_rincian (skrip db/2026-11-26/realisasi_bukti.sql); tanpa tabelnya, form lama (satu angka per komponen) tetap jalan */
+    private function adaTabelRincianRealisasi(): bool
+    {
+        return \Illuminate\Support\Facades\Cache::remember('realisasi_rincian_ada', 300, fn () => Schema::connection('mysql4')->hasTable('realisasi_rincian'));
+    }
+
+    /** data URL bukti -> ['isi' => biner, 'ext' => png|jpg|pdf]; null bila kosong; ['galat' => ...] bila format/ukuran tidak sesuai (maks. 100 MB) */
+    private function bacaBuktiRealisasi($dataUrl): ?array
+    {
+        if (!is_string($dataUrl) || $dataUrl === '') {
+            return null;
+        }
+        if (!preg_match('#^data:(image/png|image/jpeg|application/pdf);base64,(.+)$#s', $dataUrl, $m)) {
+            return ['galat' => 'format'];
+        }
+        $isi = base64_decode($m[2], true);
+        if ($isi === false || $isi === '' || strlen($isi) > 100 * 1024 * 1024) {
+            return ['galat' => 'ukuran'];
+        }
+
+        return ['isi' => $isi, 'ext' => ['image/png' => 'png', 'image/jpeg' => 'jpg', 'application/pdf' => 'pdf'][$m[1]]];
+    }
+
+    /**
+     * Periksa dan rapikan rincian realisasi seluruh tujuan sebelum data lama diganti.
+     * Tiket yang sudah diupload divisi umum tidak butuh berkas apa pun di sini (hanya jumlah).
+     * Satu baris tiket: dokumen tiket/invoice (jenis 'tiket', berisi jumlah dan berkas pertama), dokumen tiket tambahan ('etiket', boleh beberapa bila di tiket tidak tertera total),
+     * dan boarding pass ('boarding'); berkas tambahan dipasangkan ke barisnya lewat field 'baris'.
+     * @return array{0:?\Illuminate\Http\JsonResponse,1:array} [respons galat bila ada, rincian per indeks tujuan: [jenis => [[urut, keterangan, jumlah, baca], ...]]]
+     */
+    private function periksaRincianRealisasi(Request $request): array
+    {
+        $hasil = [];
+        $galat = fn (string $pesan) => response()->json(['success' => false, 'message' => $pesan], 422);
+        $labelBerkas = ['etiket' => 'Tiket', 'boarding' => 'Boarding pass'];
+        foreach ((array) $request->tujuan_realisasi as $i => $tr) {
+            $no = $i + 1;
+            $tiketSudahDiUmum = ProsesTiket::where('id_tujuan', $tr['id'] ?? 0)->where('file', '<>', '')->exists();
+            $jumlahTiket = []; // indeks baris tiket => jumlah
+            foreach (array_merge(array_keys(self::RINCIAN_REALISASI), array_keys($labelBerkas)) as $jenis) {
+                $berkasSaja = isset($labelBerkas[$jenis]);
+                $label = $labelBerkas[$jenis] ?? self::RINCIAN_REALISASI[$jenis][0];
+                $daftar = array_slice(array_values((array) ($tr['rincian'][$jenis] ?? [])), 0, self::MAKS_BARIS_RINCIAN);
+                $hasil[$i][$jenis] = [];
+                foreach ($daftar as $n => $item) {
+                    $baca = $this->bacaBuktiRealisasi($item['bukti'] ?? null);
+                    // mode edit: berkas yang sudah tersimpan dipertahankan; path-nya harus memang milik rincian tujuan ini
+                    if (!$baca && !empty($item['bukti_lama']) && is_string($item['bukti_lama'])
+                        && DB::connection('mysql4')->table('realisasi_rincian')->where('id_tujuan', $tr['id'] ?? 0)->where('bukti', $item['bukti_lama'])->exists()) {
+                        $baca = ['lama' => $item['bukti_lama']];
+                    }
+                    if ($baca && isset($baca['galat'])) {
+                        return [$galat("Bukti {$label} tujuan ke-{$no} harus berupa JPG, PNG, atau PDF maksimal 100 MB."), []];
+                    }
+                    $jumlah = $berkasSaja ? 0 : max(0, round((float) ($item['jumlah'] ?? 0), 2));
+                    if ($jenis === 'tiket') {
+                        $jumlahTiket[$n] = $jumlah;
+                    }
+                    if (!$baca && ($berkasSaja || $jumlah <= 0)) {
+                        continue; // baris kosong diabaikan
+                    }
+                    if (!$berkasSaja && $baca && $jumlah <= 0) {
+                        return [$galat("Isi jumlah {$label} tujuan ke-{$no} untuk bukti yang diunggah."), []];
+                    }
+                    if (!$berkasSaja && !$baca && !($jenis === 'tiket' && $tiketSudahDiUmum)) {
+                        return [$galat('Bukti ' . ($jenis === 'tiket' ? 'tiket/invoice' : $label) . " tujuan ke-{$no} wajib diunggah karena jumlahnya lebih dari 0."), []];
+                    }
+                    $urut = $berkasSaja && isset($item['baris']) ? max(1, (int) $item['baris']) : $n + 1;
+                    $hasil[$i][$jenis][] = ['urut' => $urut, 'keterangan' => mb_substr(trim((string) ($item['keterangan'] ?? '')), 0, 150), 'jumlah' => $jumlah, 'baca' => $baca];
+                }
+            }
+            // tiap baris tiket berjumlah > 0 wajib punya tiket (kecuali sudah diupload divisi umum) dan boarding pass; berkas tanpa jumlah ditolak
+            $punya = fn (string $jenis, int $n) => (bool) array_filter($hasil[$i][$jenis], fn ($x) => $x['urut'] === $n + 1);
+            foreach ($jumlahTiket as $n => $jumlah) {
+                // tiket yang sudah diupload divisi umum: tidak ada lagi unggahan tiket di realisasi (invoice, tiket, maupun boarding pass)
+                if ($jumlah > 0 && !$tiketSudahDiUmum && !$punya('boarding', $n)) {
+                    return [$galat('Boarding pass tiket baris ' . ($n + 1) . " tujuan ke-{$no} wajib diunggah."), []];
+                }
+            }
+            foreach (array_keys($labelBerkas) as $jenis) {
+                foreach ($hasil[$i][$jenis] as $x) {
+                    if (($jumlahTiket[$x['urut'] - 1] ?? 0) <= 0) {
+                        return [$galat('Isi jumlah tiket baris ' . $x['urut'] . " tujuan ke-{$no} untuk berkas {$labelBerkas[$jenis]} yang diunggah."), []];
+                    }
+                }
+            }
+        }
+
+        return [null, $hasil];
+    }
+
+    /** ganti rincian satu tujuan: buang baris dan berkas lama, simpan berkas baru lalu barisnya */
+    private function simpanRincianRealisasi(int $idSppd, int $idTujuan, array $perJenis): void
+    {
+        $db = DB::connection('mysql4')->table('realisasi_rincian');
+        $dipertahankan = [];
+        foreach ($perJenis as $daftar) {
+            foreach ($daftar as $item) {
+                if (isset($item['baca']['lama'])) {
+                    $dipertahankan[] = $item['baca']['lama'];
+                }
+            }
+        }
+        foreach ((clone $db)->where('id_tujuan', $idTujuan)->whereNotNull('bukti')->pluck('bukti') as $lama) {
+            if (!in_array($lama, $dipertahankan, true)) {
+                Storage::disk('public_sppd')->delete($lama);
+            }
+        }
+        (clone $db)->where('id_tujuan', $idTujuan)->delete();
+        $baris = [];
+        foreach ($perJenis as $jenis => $daftar) {
+            foreach (array_values($daftar) as $n => $item) {
+                $urut = $item['urut'] ?? $n + 1;
+                $path = null;
+                if (isset($item['baca']['lama'])) {
+                    $path = $item['baca']['lama'];
+                } elseif ($item['baca']) {
+                    $path = 'realisasi/' . $idSppd . '/bukti-' . $idTujuan . '-' . $jenis . '-' . $urut . '-' . ($n + 1) . '-' . bin2hex(random_bytes(3)) . '.' . $item['baca']['ext'];
+                    Storage::disk('public_sppd')->put($path, $item['baca']['isi']);
+                }
+                $baris[] = ['id_tujuan' => $idTujuan, 'jenis' => $jenis, 'urut' => $urut, 'keterangan' => $item['keterangan'] ?: null, 'jumlah' => $item['jumlah'], 'bukti' => $path, 'created_at' => now(), 'updated_at' => now()];
+            }
+        }
+        if ($baris) {
+            DB::connection('mysql4')->table('realisasi_rincian')->insert($baris);
+        }
+    }
+
     // realisasi
     function submitRealisasi(Request $request)
     {
@@ -955,12 +1115,29 @@ class PengajuanController extends Controller
             return response()->json(['success' => false, 'message' => 'Realisasi SPPD ini sudah diverifikasi, tidak bisa diubah lagi.'], 422);
         }
 
-        if (Realisasi::where('id_sppd', $request->id_sppd)->exists()) {
+        // rincian biaya + bukti (bila tabel rincian ada): diperiksa dulu agar data lama tidak terganti oleh isian yang tidak lengkap
+        $rincian = null;
+        if ($this->adaTabelRincianRealisasi()) {
+            [$tolak, $rincian] = $this->periksaRincianRealisasi($request);
+            if ($tolak) {
+                return $tolak;
+            }
+        }
+
+        // laporan: bila tidak diunggah ulang (mode edit), laporan yang tersimpan tetap dipakai
+        $lamaRealisasi = Realisasi::where('id_sppd', $request->id_sppd)->first();
+        $docBaru = is_string($request->doc_file) && $request->doc_file !== '';
+        if (!$docBaru && !$lamaRealisasi) {
+            return response()->json(['success' => false, 'message' => 'Laporan dan dokumen pendukung wajib diunggah.'], 422);
+        }
+        if ($lamaRealisasi) {
             Realisasi::where('id_sppd', $request->id_sppd)->delete();
         }
-        $file = base64_decode(str_replace('data:application/pdf;base64,', '', $request->doc_file), true);
-        $fileName = 'realisasi/' . $request->id_sppd . '.pdf';
-        if (Storage::disk('public_sppd')->put($fileName, $file)) {
+        $fileName = $docBaru ? 'realisasi/' . $request->id_sppd . '.pdf' : $lamaRealisasi->doc_file;
+        $docTersimpan = $docBaru
+            ? Storage::disk('public_sppd')->put($fileName, base64_decode(str_replace('data:application/pdf;base64,', '', $request->doc_file), true))
+            : true;
+        if ($docTersimpan) {
             $realisasi = new Realisasi();
             $realisasi->id_sppd = $request->id_sppd;
             $realisasi->submitted_by = Employe::employeId();
@@ -971,13 +1148,21 @@ class PengajuanController extends Controller
                     if (RealisasiTujuan::where('id_tujuan', $tujuan_realisasi[$i]['id'])->exists()) {
                         RealisasiTujuan::where('id_tujuan', $tujuan_realisasi[$i]['id'])->delete();
                     }
+                    // total per komponen = jumlah seluruh baris rincian (dihitung server); tanpa tabel rincian memakai angka kiriman form lama
+                    $total = [];
+                    foreach (self::RINCIAN_REALISASI as $jenis => [, $kolomTotal]) {
+                        $total[$kolomTotal] = $rincian !== null ? array_sum(array_column($rincian[$i][$jenis] ?? [], 'jumlah')) : ($tujuan_realisasi[$i][$kolomTotal] ?? 0);
+                    }
+                    if ($rincian !== null) {
+                        $this->simpanRincianRealisasi((int) $request->id_sppd, (int) $tujuan_realisasi[$i]['id'], $rincian[$i] ?? []);
+                    }
                     RealisasiTujuan::insert([
                         'id_tujuan' => $tujuan_realisasi[$i]['id'],
-                        'rill_tiket'  => $tujuan_realisasi[$i]['rill_tiket'],
-                        'rill_hotel' => $tujuan_realisasi[$i]['rill_hotel'],
-                        'rill_t_lokal'=> $tujuan_realisasi[$i]['rill_t_lokal'],
-                        'rill_t_umum'=> $tujuan_realisasi[$i]['rill_t_umum'],
-                        'rill_bbm' => $tujuan_realisasi[$i]['rill_bbm'],
+                        'rill_tiket'  => $total['rill_tiket'],
+                        'rill_hotel' => $total['rill_hotel'],
+                        'rill_t_lokal'=> $total['rill_t_lokal'],
+                        'rill_t_umum'=> $total['rill_t_umum'],
+                        'rill_bbm' => $total['rill_bbm'],
                         'rill_wb' =>  date('Y-m-d H:i:s', strtotime($tujuan_realisasi[$i]['rill_wb'])),
                         'rill_wt' => date('Y-m-d H:i:s', strtotime($tujuan_realisasi[$i]['rill_wt'])),
                     ]);
