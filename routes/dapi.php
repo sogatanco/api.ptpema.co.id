@@ -25,6 +25,28 @@ use App\Http\Controllers\Verify\ScanVerif;
 use App\Http\Middleware\Role;
 use App\Http\Controllers\Kontrak\ContractController;
 
+// Agen AI (Claude): obrolan dengan unggah dokumen dan gambar (jawaban dialirkan sebagai teks); pengaturan kunci API hanya untuk superuser
+Route::controller(\App\Http\Controllers\Ai\AgenAiController::class)->group(function () {
+     Route::post('ai/chat', 'chat')->middleware(['role:Employee', 'throttle:20,1']);
+});
+Route::controller(\App\Http\Controllers\Ai\AgenAiPengaturanController::class)->group(function () {
+     Route::get('ai/pengaturan', 'tampil')->middleware('role:SuperAdmin');
+     Route::put('ai/pengaturan', 'simpan')->middleware('role:SuperAdmin');
+     Route::delete('ai/pengaturan/kunci', 'hapusKunci')->middleware('role:SuperAdmin');
+     Route::post('ai/pengaturan/uji', 'uji')->middleware(['role:SuperAdmin', 'throttle:6,1']);
+});
+// riwayat percakapan Agen AI milik sendiri (semua karyawan)
+Route::controller(\App\Http\Controllers\Ai\AgenAiRiwayatSayaController::class)->group(function () {
+     Route::get('ai/riwayat-saya', 'daftar')->middleware('role:Employee');
+     Route::get('ai/riwayat-saya/{id}', 'tampil')->whereNumber('id')->middleware('role:Employee');
+});
+// riwayat dan pemakaian Agen AI per karyawan (superuser)
+Route::controller(\App\Http\Controllers\Ai\AgenAiRiwayatController::class)->group(function () {
+     Route::get('ai/riwayat/ringkasan', 'ringkasan')->middleware('role:SuperAdmin');
+     Route::get('ai/riwayat/karyawan/{employeId}', 'percakapanKaryawan')->middleware('role:SuperAdmin');
+     Route::get('ai/riwayat/percakapan/{id}', 'percakapan')->whereNumber('id')->middleware('role:SuperAdmin');
+});
+
 Route::controller(InvCat::class)->group(function () {
      Route::get('inven/category', 'index')->middleware("role:Employee");
 });
@@ -107,6 +129,9 @@ Route::controller(PengajuanController::class)->group(function(){
      Route::post('sppd/pengajuan/update/{id}', 'updatePengajuan')->middleware("role:Employee");
      Route::post('sppd/pengajuan/review/{id_doc}', 'persetujuan')->middleware("role:Employee");
     Route::post('sppd/pengajuan/sign-pdf/{id}', 'signPdf')->middleware("role:Employee");
+     Route::get('sppd/pengajuan/{id}/pernyataan-rill/penanda-tangan', 'penandaTanganRill')->middleware("role:Employee");
+     Route::get('sppd/serah-terima/info', 'infoSerahTerima')->middleware("role:AdminSPPD");
+     Route::get('sppd/pengajuan/{id}/berkas-cetak', 'berkasCetak')->whereNumber('id')->middleware("role:AdminSPPD");
      Route::post('sppd/pengajuan/realisasi', 'submitRealisasi')->middleware("role:Employee");
      Route::post('sppd/pengajuan/done', 'done')->middleware("role:Employee");
      Route::post('sppd/pengajuan/umum/ubah', 'ubahUmum')->middleware("role:UmumSppd");
@@ -152,6 +177,7 @@ Route::controller(\App\Http\Controllers\Sppd\RenbisController::class)->group(fun
      Route::get('renbis/akses', 'akses')->middleware("role:Employee");
      Route::get('renbis', 'index')->middleware("role:Employee");
      Route::post('renbis', 'store')->middleware("role:Employee");
+     Route::post('renbis/impor', 'impor')->middleware(["role:Employee", 'throttle:20,1']);
      Route::post('renbis/{id}/update', 'update')->middleware("role:Employee");
      Route::post('renbis/{id}/hapus', 'destroy')->middleware("role:Employee");
 });
@@ -201,6 +227,15 @@ Route::controller(DocusignController::class)->group(function () {
           Route::get('docusign/public/verify/{uuid}', 'verify');
           Route::get('docusign/public/verify/{uuid}/file', 'verifyFile');
      });
+});
+
+// Daftar rincian pengeluaran riil untuk pelaksana SPPD bukan karyawan: kirim ulang email (login) dan tautan email publik (token)
+Route::controller(\App\Http\Controllers\Sppd\RillTamuController::class)->group(function () {
+    Route::post('sppd/pengajuan/{idSppd}/pernyataan-rill/kirim', 'kirim')->middleware('role:Employee');
+    Route::middleware('throttle:30,1')->group(function () {
+        Route::get('sppd/public/rill/{token}', 'publikInfo');
+        Route::post('sppd/public/rill/{token}', 'publikJawab');
+    });
 });
 
 // Rekap SPPD yang sudah di-approve (aktif dan void), per tahun

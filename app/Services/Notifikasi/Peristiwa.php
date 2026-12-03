@@ -163,7 +163,7 @@ class Peristiwa
         if (!$sppd) {
             return;
         }
-        $laporan = in_array($v->type, ['check_document', 'verif_realisasi'], true);
+        $laporan = in_array($v->type, ['check_document', 'verif_document', 'verif_realisasi'], true);
         $ekstendLangkah = self::tipeEkstend((string) $v->type);
         $noEks = $ekstendLangkah && preg_match('/^extend-(\d+)$/', (string) $v->type, $mm) ? (int) $mm[1] : null;
         $objek = $laporan ? 'laporan realisasi SPPD' : ($ekstendLangkah ? 'penambahan hari (' . ($noEks ? 'extend ' . $noEks : 'extend') . ') SPPD' : 'SPPD');
@@ -171,7 +171,7 @@ class Peristiwa
             'modul' => 'sppd',
             'event' => ($laporan ? 'sppd.laporan_' : ($ekstendLangkah ? 'sppd.extend_' : 'sppd.')) . ($setuju ? 'disetujui' : 'ditolak'),
             'judul' => ucfirst($objek) . ($setuju ? ' disetujui' : ' ditolak'),
-            'isi' => "{$pelaku} " . ($setuju ? 'menyetujui' : 'menolak') . " {$objek} a.n. {$sppd->nama} (nomor {$sppd->nomor_sppd}).{$catatan}",
+            'isi' => "{$pelaku} " . ($setuju ? 'menyetujui' : 'menolak') . " {$objek} a.n. {$sppd->nama} (nomor {$sppd->nomor_sppd}).{$catatan}" . (!$setuju && $laporan ? ($catatan !== '' && !str_ends_with(rtrim($catatan), '.') ? '.' : '') . ' Mohon diperbaiki, lalu kirim ulang realisasi.' : ''),
             'ref' => $v->id_doc,
         ];
         // pengaju melihatnya di tab pengajuan (#1), pemilik SPPD di tab SPPD saya (#2)
@@ -180,6 +180,20 @@ class Peristiwa
             Hub::kirim($sppd->employe_id, $v->id_employe, $pesan + ['url' => self::urlSppd($v->id_doc, 2)]);
         }
         if ($setuju) {
+            // approval terakhir selesai dan realisasi sudah terverifikasi: realisasi masuk "perlu diproses" divisi keuangan
+            if (VerifStep::where('id_doc', $v->id_doc)->where('type', 'verif_realisasi')->where('status', 'approve')->exists()
+                && !VerifStep::where('id_doc', $v->id_doc)->whereNull('status')->exists()
+                && !array_key_exists((int) $sppd->id, SppdVoid::peta())) {
+                Hub::kirim(Structure::where('roles', 'like', '%KeuanganSppd%')->pluck('employe_id')->all(), $v->id_employe, [
+                    'modul' => 'sppd',
+                    'event' => 'sppd.realisasi_siap_keuangan',
+                    'judul' => 'Realisasi SPPD disetujui, siap diproses divisi keuangan: ' . $sppd->nomor_sppd,
+                    'isi' => 'Seluruh approval realisasi SPPD ' . self::ringkasSppd($sppd) . ' telah selesai. Mohon proses pembayaran realisasi.',
+                    'url' => self::urlSppd((string) $sppd->nomor_dokumen, 4, true),
+                    'ref' => $sppd->nomor_dokumen,
+                    'data' => ['nomor_sppd' => $sppd->nomor_sppd],
+                ]);
+            }
             // extend: langkah berikutnya hanya dari extend yang sama (tiap extend punya approval sendiri)
             $berikut = VerifStep::where('id_doc', $v->id_doc)->where('step', '>', $v->step)->when($ekstendLangkah, fn ($q) => $q->where('type', $v->type))->orderBy('step')->value('id_employe');
             if ($berikut) {

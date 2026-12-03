@@ -139,6 +139,75 @@ class RenbisController extends Controller
         return new PostResource(true, 'Renbis ditambahkan', ['id' => $r->id]);
     }
 
+    /**
+     * Impor renbis dari Excel (dibaca di peramban, dikirim sebagai daftar baris): { baris: [{ no, renbis, tahun, rkap }] }.
+     * Tiap baris divalidasi seperti tambah satu per satu. Renbis yang sudah ada (tahun + nama sama, tanpa membedakan huruf besar-kecil)
+     * dilewati, begitu juga duplikat di dalam file yang sama; baris tidak valid ditolak dengan alasannya. Baris valid lain tetap disimpan.
+     */
+    public function impor(Request $request)
+    {
+        if (!$this->boleh()) {
+            return $this->ditolak();
+        }
+        $request->validate(['baris' => 'required|array|min:1|max:1000'], [
+            'baris.required' => 'Tidak ada baris yang dibaca dari file.',
+            'baris.max' => 'Maksimal 1.000 baris per impor.',
+        ]);
+
+        $ada = [];
+        foreach (Renbis::query()->where('tahun', '>=', 2000)->get(['renbis', 'tahun']) as $r) {
+            $ada[(int) $r->tahun . '|' . mb_strtolower(trim((string) $r->renbis))] = true;
+        }
+        $dalamFile = [];
+        $ditambah = [];
+        $dilewati = [];
+        $ditolak = [];
+
+        DB::connection('mysql4')->transaction(function () use ($request, &$ada, &$dalamFile, &$ditambah, &$dilewati, &$ditolak) {
+            foreach (array_values((array) $request->input('baris')) as $i => $b) {
+                $b = (array) $b;
+                $no = (int) ($b['no'] ?? $i + 2);
+                $nama = trim((string) ($b['renbis'] ?? ''));
+                $tahun = $b['tahun'] ?? null;
+                $rkap = $b['rkap'] ?? null;
+                $tolak = function (string $alasan) use (&$ditolak, $no, $nama) {
+                    $ditolak[] = ['no' => $no, 'renbis' => $nama, 'alasan' => $alasan];
+                };
+
+                if ($nama === '') {
+                    $tolak('Nama renbis kosong.');
+                } elseif (mb_strlen($nama) > 255) {
+                    $tolak('Nama renbis lebih dari 255 karakter.');
+                } elseif (!is_numeric($tahun) || (float) $tahun != (int) $tahun || (int) $tahun < 2000 || (int) $tahun > 2100) {
+                    $tolak('Tahun tidak valid (harus 2000 sampai 2100).');
+                } elseif (!is_numeric($rkap) || (float) $rkap < 0 || (float) $rkap > 999999999999999) {
+                    $tolak('Nilai RKAP tidak valid (harus angka, tidak negatif).');
+                } else {
+                    $tahun = (int) $tahun;
+                    $kunci = $tahun . '|' . mb_strtolower($nama);
+                    if (isset($dalamFile[$kunci])) {
+                        $dilewati[] = ['no' => $no, 'renbis' => $nama, 'tahun' => $tahun, 'alasan' => 'Duplikat dalam file (baris ' . $dalamFile[$kunci] . ').'];
+                    } elseif (isset($ada[$kunci])) {
+                        $dilewati[] = ['no' => $no, 'renbis' => $nama, 'tahun' => $tahun, 'alasan' => 'Sudah ada di tahun ' . $tahun . '.'];
+                    } else {
+                        Renbis::create(['renbis' => $nama, 'tahun' => $tahun, 'rkap' => round((float) $rkap)]);
+                        $ditambah[] = ['no' => $no, 'renbis' => $nama, 'tahun' => $tahun];
+                    }
+                    $dalamFile[$kunci] = $no;
+                }
+            }
+        });
+
+        return new PostResource(true, count($ditambah) . ' renbis ditambahkan, ' . count($dilewati) . ' dilewati, ' . count($ditolak) . ' ditolak.', [
+            'ditambah' => count($ditambah),
+            'dilewati' => count($dilewati),
+            'ditolak' => count($ditolak),
+            'rincian_ditambah' => array_slice($ditambah, 0, 200),
+            'rincian_dilewati' => array_slice($dilewati, 0, 200),
+            'rincian_ditolak' => array_slice($ditolak, 0, 200),
+        ]);
+    }
+
     public function update(Request $request, $id)
     {
         if (!$this->boleh()) {

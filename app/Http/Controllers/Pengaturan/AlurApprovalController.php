@@ -30,7 +30,10 @@ class AlurApprovalController extends Controller
 
     private const TIPE_TAMBAHAN = ['check_document', 'verif_document', 'verif_realisasi', 'pemohon', 'approval_hotel', 'extend'];
 
-    private const SUMBER_TAMBAHAN = ['posisi', 'id_base', 'puk_divisi', 'ttd_dokumen', 'pemohon_sppd'];
+    // jenis langkah lama yang boleh dihapus lebih dulu saat aturan tambahan dijalankan (kolom alur_aturan.hapus_tipe)
+    private const TIPE_HAPUS = ['check_document', 'verif_document', 'verif_realisasi', 'pemohon', 'approval_hotel', 'extend'];
+
+    private const SUMBER_TAMBAHAN = ['posisi', 'id_base', 'puk_divisi', 'ttd_dokumen', 'pemohon_sppd', 'role_verifdoc'];
 
     /** role akses sistem yang dipakai pengguna (users.roles berisi array JSON) */
     private function daftarRole(): array
@@ -308,7 +311,7 @@ class AlurApprovalController extends Controller
     {
         $hapus = array_values(array_unique(array_map('strval', (array) $request->input('hapus_tipe', []))));
         foreach ($hapus as $h) {
-            if (!in_array($h, self::TIPE_TAMBAHAN, true)) {
+            if (!in_array($h, self::TIPE_HAPUS, true)) {
                 $this->gagal('Jenis langkah yang dihapus tidak dikenal: ' . $h);
             }
         }
@@ -353,6 +356,16 @@ class AlurApprovalController extends Controller
                 }
                 $nilai = (int) $l['nilai'];
             }
+            // pengganti bila orang terpilih adalah pelaksana SPPD itu sendiri (mis. Direktur Umum dan Keuangan yang bepergian diganti Direktur Utama):
+            // hanya untuk sumber jabatan; disimpan sebagai lewati_jika_sama = 'ganti_pelaksana' + cadangan jabatan
+            $gantiJabatan = null;
+            if ($sumber === 'posisi' && ($l['lewati_jika_sama'] ?? null) === 'ganti_pelaksana') {
+                $kode = $l['cadangan_nilai'] ?? null;
+                if (!is_numeric($kode) || !DB::table('ptpemaco_hr_production.positions')->where('id', (int) $kode)->exists()) {
+                    $this->gagal("Langkah $no: pilih jabatan pengganti bila pelaksana SPPD sama dengan orang di langkah ini.");
+                }
+                $gantiJabatan = (int) $kode;
+            }
             $langkah[] = [
                 'urutan' => $no,
                 'tipe' => $tipe,
@@ -361,9 +374,9 @@ class AlurApprovalController extends Controller
                 'nilai' => $nilai,
                 'nilai_teks' => null,
                 'urutan_sumber' => $off,
-                'cadangan_sumber' => null,
-                'cadangan_nilai' => null,
-                'lewati_jika_sama' => null,
+                'cadangan_sumber' => $gantiJabatan === null ? null : 'posisi',
+                'cadangan_nilai' => $gantiJabatan,
+                'lewati_jika_sama' => $gantiJabatan === null ? null : 'ganti_pelaksana',
                 'lewati_ganda' => !empty($l['lewati_ganda']) ? 1 : 0,
                 'nama_hr' => !empty($l['nama_hr']) && $sumber === 'posisi' ? 1 : 0,
                 'notif' => 0,

@@ -203,6 +203,40 @@ class SuratTteService
     }
 
     /**
+     * Hitung ulang hash rantai langkah yang SUDAH disetujui dan bernomor lebih besar dari $stepAwal (mis. "Dibuat oleh" rill yang
+     * nomornya sudah di belakang langkah hotel/extend yang baru disetujui). Hash langkah dengan nomor <= $stepAwal tidak disentuh.
+     * Ditulis dengan hapus lalu sisip (id sama) karena UPDATE pada langkah yang sudah disetujui memicu trigger log persetujuan lagi.
+     */
+    public static function hitungUlangRantaiSesudah(string $noDocument, int $stepAwal): void
+    {
+        try {
+            if (!self::hasChainColumn()) {
+                return;
+            }
+            $hash = self::sppdContentHash($noDocument);
+            $baris = VerifStep::where('id_doc', $noDocument)->where('status', 'approve')->whereNotNull('chain_sha256')
+                ->where('step', '>', $stepAwal)->orderBy('step')->orderBy('id')->get();
+            foreach ($baris as $b) {
+                $prev = (string) VerifStep::where('id_doc', $noDocument)->where('status', 'approve')->whereNotNull('chain_sha256')
+                    ->where('step', '<', $b->step)->orderByDesc('step')->value('chain_sha256');
+                $baru = self::chainOf($prev, $hash, $b);
+                if (hash_equals($baru, (string) $b->chain_sha256)) {
+                    continue;
+                }
+                $atribut = $b->getAttributes();
+                $atribut['chain_sha256'] = $baru;
+                $db = \Illuminate\Support\Facades\DB::connection($b->getConnectionName());
+                $db->transaction(function () use ($db, $b, $atribut) {
+                    $db->table($b->getTable())->where('id', $b->id)->delete();
+                    $db->table($b->getTable())->insert($atribut);
+                });
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
      * @return array{hash: string, valid: bool}|null latest chain hash and whether it still matches the current content
      */
     public static function chain(string $noDocument, ?string $contentHash): ?array
@@ -386,6 +420,91 @@ class SuratTteService
     }
 
     /**
+     * QR berwarna biru (#0F52BA) dengan modul bulat, mata kotak bersudut membulat, dan logo di tengah, seperti QR TTE di Surat Tugas (react-qrcode-logo).
+     * Digambar dengan primitif TCPDF (tanpa GD); logo adalah PNG tanpa alpha (resources/images/tte-logo.png).
+     */
+    private static function gambarQrBerlogo(Fpdi $pdf, string $url, float $x, float $y, float $size): void
+    {
+        $qr = new \chillerlan\QRCode\QRCode(new \chillerlan\QRCode\QROptions(['eccLevel' => \chillerlan\QRCode\Common\EccLevel::H, 'addQuietzone' => false, 'outputBase64' => false]));
+        $qr->addByteSegment($url);
+        $matrix = $qr->getQRMatrix();
+        $count = $matrix->getSize();
+        $cell = $size / $count;
+        $pusat = $count / 2;
+        $setengahLogo = $count * 0.27 / 2; // lebar logo 25% sisi QR; sedikit lebih lapang agar modul di sekitarnya tidak tertimpa
+        $mata = [\chillerlan\QRCode\Data\QRMatrix::M_FINDER_DARK, \chillerlan\QRCode\Data\QRMatrix::M_FINDER_DOT];
+
+        $pdf->SetFillColor(15, 82, 186);
+        for ($r = 0; $r < $count; $r++) {
+            for ($c = 0; $c < $count; $c++) {
+                if (!$matrix->check($c, $r)) {
+                    continue;
+                }
+                if (abs($c + 0.5 - $pusat) < $setengahLogo && abs($r + 0.5 - $pusat) < $setengahLogo) {
+                    continue; // area logo
+                }
+                if ($matrix->checkTypeIn($c, $r, $mata)) {
+                    $pdf->Rect($x + $c * $cell, $y + $r * $cell, $cell + 0.02, $cell + 0.02, 'F');
+                } else {
+                    $pdf->Circle($x + ($c + 0.5) * $cell, $y + ($r + 0.5) * $cell, $cell * 0.46, 0, 360, 'F');
+                }
+            }
+        }
+        $logo = resource_path('images/tte-logo.png');
+        if (is_file($logo)) {
+            $lebar = $size * 0.25;
+            $pdf->Image($logo, $x + ($size - $lebar) / 2, $y + ($size - $lebar) / 2, $lebar, $lebar, 'PNG');
+        }
+    }
+
+    /**
+     * Taruh stempel TTE (QR berlogo, atau teks bila tanpa kode verifikasi) pada halaman terakhir PDF. Koordinat dan ukuran dalam pt (titik kiri-atas halaman).
+     */
+    public static function stampPdf(string $pdfBytes, array $lines, float $xPt, float $yPt, float $wPt, float $hPt, ?string $qrUrl = null): string
+    {
+        $source = tempnam(sys_get_temp_dir(), 'stm');
+        $target = tempnam(sys_get_temp_dir(), 'stm');
+        $k = 25.4 / 72;
+        try {
+            file_put_contents($source, $pdfBytes);
+            $pdf = new Fpdi();
+            $pdf->SetAutoPageBreak(false);
+            $pdf->setPrintHeader(false);
+            $pdf->setPrintFooter(false);
+            $pageCount = $pdf->setSourceFile($source);
+            for ($i = 1; $i <= $pageCount; $i++) {
+                $tpl = $pdf->importPage($i);
+                $size = $pdf->getTemplateSize($tpl);
+                $pdf->AddPage($size['width'] > $size['height'] ? 'L' : 'P', [$size['width'], $size['height']]);
+                $pdf->useTemplate($tpl);
+                if ($i === $pageCount) {
+                    $x = $xPt * $k;
+                    $y = $yPt * $k;
+                    $w = $wPt * $k;
+                    $h = $hPt * $k;
+                    if ($qrUrl) {
+                        // gaya sama dengan TTE pada Surat Tugas: QR titik-titik biru berlogo, tanpa bingkai dan tanpa teks di sampingnya
+                        // (nama dan jabatan penanda tangan sudah tercetak di bawah kotak pada surat)
+                        self::gambarQrBerlogo($pdf, $qrUrl, $x, $y, min($h, $w));
+                    } else {
+                        // tanpa kode verifikasi (pelaksana non-karyawan): keterangan singkat tanpa bingkai
+                        $pdf->SetFont('dejavusans', '', 6.2);
+                        $pdf->SetTextColor(25, 25, 25);
+                        $pdf->MultiCell($w, $h - 3, implode("
+", $lines), 0, 'L', false, 1, $x, $y + 1.5, true, 0, false, true, $h - 3, 'T');
+                    }
+                }
+            }
+            $pdf->Output($target, 'F');
+
+            return (string) file_get_contents($target);
+        } finally {
+            @unlink($source);
+            @unlink($target);
+        }
+    }
+
+    /**
      * Embed a cryptographic signature (certificate carries signer name and
      * position) into the given PDF and return the signed bytes.
      */
@@ -403,6 +522,8 @@ class SuratTteService
         $leaf = DocusignPdfService::issueSignerCertificate([$signer], $certificatePath, $privateKeyPath);
         $paraf = $tte['paraf'] ?? [];
         $parafText = implode('; ', array_map(fn ($p) => trim($p['name'] . ($p['position'] ? ' (' . $p['position'] . ')' : '')), $paraf));
+        // pembuat dokumen (mis. surat pernyataan rill: pengaju yang membuat, pelaksana yang menandatangani)
+        $dibuatText = !empty($tte['dibuat_oleh']) ? 'Dibuat oleh: ' . $tte['dibuat_oleh'] . '. ' : '';
         try {
             file_put_contents($source, $pdfBytes);
 
@@ -410,7 +531,7 @@ class SuratTteService
             $pdf->SetAutoPageBreak(false);
             $pdf->SetTitle($title . ' ' . $noDocument);
             $pdf->SetAuthor((string) $tte['name']);
-            $pdf->SetSubject(($parafText !== '' ? 'Paraf: ' . $parafText . '. ' : '') . 'Ditandatangani: ' . trim($tte['name'] . ($tte['position'] ? ' (' . $tte['position'] . ')' : '')));
+            $pdf->SetSubject($dibuatText . ($parafText !== '' ? 'Paraf: ' . $parafText . '. ' : '') . 'Ditandatangani: ' . trim($tte['name'] . ($tte['position'] ? ' (' . $tte['position'] . ')' : '')));
             $pdf->SetKeywords('Kode TTE ' . $tte['code']);
             $pdf->setPrintHeader(false);
             $pdf->setPrintFooter(false);
@@ -431,7 +552,7 @@ class SuratTteService
                 [
                     'Name' => (string) $tte['name'],
                     'Location' => 'Indonesia',
-                    'Reason' => ($parafText !== '' ? 'Paraf: ' . $parafText . '. ' : '') . 'Ditandatangani secara elektronik oleh ' . trim($tte['name'] . ($tte['position'] ? ' (' . $tte['position'] . ')' : '')) . ' - Kode TTE ' . $tte['code'],
+                    'Reason' => $dibuatText . ($parafText !== '' ? 'Paraf: ' . $parafText . '. ' : '') . 'Ditandatangani secara elektronik oleh ' . trim($tte['name'] . ($tte['position'] ? ' (' . $tte['position'] . ')' : '')) . ' - Kode TTE ' . $tte['code'],
                     'ContactInfo' => self::verifyUrl($noDocument, $type),
                 ]
             );

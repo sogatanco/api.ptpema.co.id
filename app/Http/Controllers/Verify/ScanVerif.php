@@ -33,6 +33,10 @@ class ScanVerif extends Controller
                 $d->original_hash = \App\Services\SuratTteService::sppdContentHash($d->id_doc);
             }
         }
+        // daftar rincian pengeluaran riil (surat pernyataan rill) bertanda tangan digital: verifikasi memakai PDF-nya sendiri
+        if ($d && in_array((string) $request->type, \App\Services\Sppd\PernyataanRillService::TIPE, true)) {
+            $this->lengkapiRill($d, $id_doc);
+        }
         if ($d->jenis_doc==2) {
             $data=ListSurat::where('no_document',$d->id_doc)->first();
             $data['signer']=Structure::where('employe_id', $data->sign_by)->first();
@@ -60,5 +64,46 @@ class ScanVerif extends Controller
             $d->detail= [];
         }
         return new PostResource(true, 'success', $d);
+    }
+
+    /** judul, hash PDF, status tanda tangan PDF, tautan dokumen, dan kedua penanda tangan surat pernyataan rill */
+    private function lengkapiRill($d, string $idDoc): void
+    {
+        $sppd = \App\Models\Sppd\Sppd::where('nomor_dokumen', $idDoc)->first();
+        $d->jenis_name = 'Daftar Rincian Pengeluaran Riil Perjalanan Dinas';
+        $d->original_hash = null;
+        $d->pdf_hash = null;
+        $d->pdf_hashes = [];
+        $d->berkas = null;
+        $d->pdf_bertanda_tangan = false;
+        if ($sppd) {
+            $path = \App\Services\Sppd\PernyataanRillService::pathBerkas((int) $sppd->id);
+            $disk = \Illuminate\Support\Facades\Storage::disk('public_sppd');
+            if ($path && $disk->exists($path)) {
+                $bytes = $disk->get($path);
+                $d->berkas = $path;
+                $d->pdf_hashes = [['kind' => '', 'hash' => hash('sha256', $bytes)]];
+                $d->pdf_bertanda_tangan = str_contains($bytes, '/ByteRange');
+            }
+        }
+        $peran = ['rill_admin' => 'Dibuat oleh', 'rill_pelaksana' => 'Yang melakukan perjalanan dinas'];
+        $d->penanda_tangan = collect($peran)->map(function ($label, $tipe) use ($idDoc, $sppd) {
+            $v = ListVerif::where('id_doc', $idDoc)->where('type', $tipe)->first();
+            $step = \App\Models\ESign\VerifStep::where('id_doc', $idDoc)->where('type', $tipe)->orderByDesc('id')->first();
+            if (!$step) {
+                return null;
+            }
+            $tamu = trim((string) $step->id_employe) === '-' || trim((string) $step->id_employe) === '';
+
+            return [
+                'peran' => $label,
+                'nama' => $tamu ? (string) ($sppd->nama ?? '') : (string) ($v->employe_name ?? ''),
+                'jabatan' => (string) $step->id_current_position,
+                'status' => $step->status,
+                'kode' => $step->status === 'approve' ? \App\Services\SuratTteService::codeFor($idDoc, $tipe) : null,
+                'waktu' => $step->status ? (string) $step->updated_at : null,
+                'via' => $tamu ? 'tautan email' : 'akun',
+            ];
+        })->filter()->values()->all();
     }
 }

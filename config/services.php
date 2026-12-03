@@ -31,6 +31,15 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
+    // Agen AI (Sleding, Claude): kunci utama diisi superuser lewat Setting (database); nilai di sini hanya cadangan / bawaan
+    'anthropic' => [
+        'key' => env('ANTHROPIC_API_KEY'),
+        'model' => env('ANTHROPIC_MODEL', 'claude-opus-5-5'),
+        'effort' => env('ANTHROPIC_EFFORT'), // low | medium | high | xhigh | max; kosong = bawaan model
+        'max_tokens' => (int) env('ANTHROPIC_MAX_TOKENS', 16000),
+        'ca_bundle' => env('ANTHROPIC_CA_BUNDLE'), // jalur cacert.pem bila PHP server tidak punya sertifikat CA; kosong = otomatis
+    ],
+
     'whatsapp' => [
         'base_url' => env('WHATSAPP_BASE_URL'),
         'api_key' => env('WHATSAPP_API_KEY'),

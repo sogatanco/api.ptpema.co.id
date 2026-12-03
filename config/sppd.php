@@ -7,5 +7,5 @@ return [
     'proses_paralel_mulai' => env('SPPD_PROSES_PARALEL_MULAI', '2026-11-18'),
 
     // batas total hari extend per SPPD (jumlah semua extend yang masih aktif: menunggu atau disetujui; extend dibatalkan/ditolak tidak dihitung)
-    'maks_hari_extend' => (int) env('SPPD_MAKS_HARI_EXTEND', 5),
+    'maks_hari_extend' => (int) env('SPPD_MAKS_HARI_EXTEND', 0), // 0 = extend tidak dibatasi hari
 ];

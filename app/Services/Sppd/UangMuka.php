@@ -54,21 +54,21 @@ class UangMuka
      * Hotel dipesan admin dan transportasi lokal via vendor tidak masuk uang muka. Tanpa kolom/data: hotel sendiri, transport mandiri.
      * Extend meminjam baris tujuan asalnya (id sama), jadi mengikuti pilihan tujuan itu.
      *
-     * @return array{hotel_admin:bool,hotel_tidak:bool,transport_vendor:bool}
+     * @return array{hotel_admin:bool,hotel_tidak:bool,transport_vendor:bool,transport_kantor:bool}
      */
     public static function pilihan($t): array
     {
         static $cache = [];
         $id = (int) ($t->id ?? 0);
         if (!$id) {
-            return ['hotel_admin' => false, 'hotel_tidak' => false, 'transport_vendor' => false];
+            return ['hotel_admin' => false, 'hotel_tidak' => false, 'transport_vendor' => false, 'transport_kantor' => false];
         }
         if (!isset($cache[$id])) {
             $db = \Illuminate\Support\Facades\DB::connection('mysql4');
             $ada = \Illuminate\Support\Facades\Cache::remember('tujuan_sppds_has_hotel_transport', 300, fn () => \Illuminate\Support\Facades\Schema::connection('mysql4')->hasColumn('tujuan_sppds', 'hotel_oleh')
                 && \Illuminate\Support\Facades\Schema::connection('mysql4')->hasColumn('tujuan_sppds', 'transport_lokal'));
             $row = $ada ? $db->table('tujuan_sppds')->where('id', $id)->first(['hotel_oleh', 'transport_lokal']) : null;
-            $cache[$id] = ['hotel_admin' => in_array($row->hotel_oleh ?? 'sendiri', ['admin', 'tidak'], true), 'hotel_tidak' => ($row->hotel_oleh ?? 'sendiri') === 'tidak', 'transport_vendor' => ($row->transport_lokal ?? 'mandiri') === 'vendor'];
+            $cache[$id] = ['hotel_admin' => in_array($row->hotel_oleh ?? 'sendiri', ['admin', 'tidak'], true), 'hotel_tidak' => ($row->hotel_oleh ?? 'sendiri') === 'tidak', 'transport_vendor' => ($row->transport_lokal ?? 'mandiri') === 'vendor', 'transport_kantor' => ($row->transport_lokal ?? 'mandiri') === 'kantor'];
         }
 
         return $cache[$id];
@@ -85,8 +85,8 @@ class UangMuka
         if ($pilihan['hotel_admin']) {
             $p['hotel'] = 0; // hotel dipesan admin / tidak menginap: tidak termasuk uang muka
         }
-        if ($pilihan['transport_vendor']) {
-            $p['transport_lokal'] = 0; // transportasi lokal via vendor: tidak termasuk uang muka
+        if ($pilihan['transport_vendor'] || $pilihan['transport_kantor']) {
+            $p['transport_lokal'] = 0; // transportasi lokal via vendor / kendaraan kantor: tidak termasuk uang muka
         }
         $hari = (int) $t->jumlah_hari;
         // malam tambahan (extend yang bersambung dengan pengajuan sebelumnya) ikut biaya hotel; SPPD biasa tidak punya

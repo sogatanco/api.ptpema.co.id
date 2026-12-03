@@ -19,8 +19,6 @@ use App\Services\SignatureService;
 use App\Services\SuratTteService;
 use App\Models\ESign\VerifStep;
 use App\Models\Sppd\ApprovedSppd;
-use App\Models\Sppd\CheklistDoc;
-use App\Models\Sppd\CheklistDokRealisasi;
 use App\Models\Sppd\Dashboard;
 use App\Models\Sppd\GroupByKar;
 use App\Models\Sppd\HitunganBiaya;
@@ -220,7 +218,13 @@ class PengajuanController extends Controller
             });
 
 
+            // realisasi masuk "perlu diproses" setelah SEMUA approval selesai: langkah realisasi terakhir (verif_realisasi) disetujui dan tidak ada langkah lain
+            // yang masih menunggu (mis. approval Hotel 30% atau extend yang diajukan belakangan), karena jumlah yang dibayar bergantung padanya
             $data2 = ListSppdRingan::where('realisasi_status', 'verified')->where($siapKeuangan)->where('by_keuangan', 0)->whereNotIn('id', $voidIds)->get();
+            if ($data2->isNotEmpty()) {
+                $masihMenunggu = VerifStep::whereIn('id_doc', $data2->pluck('nomor_dokumen'))->whereNull('status')->pluck('id_doc')->unique();
+                $data2 = $data2->reject(fn ($d) => $masihMenunggu->contains($d->nomor_dokumen))->values();
+            }
             $data2 = $data2->map(function ($d2) {
                 $d2->type_proses = 'realisasi';
                 $d2array = $d2->toArray();
@@ -257,15 +261,52 @@ class PengajuanController extends Controller
             ->selectRaw('tujuan_sppds.id_sppd as id_sppd, count(distinct tigapuluhs.id_tujuan) as jumlah')
             ->groupBy('tujuan_sppds.id_sppd')->pluck('jumlah', 'id_sppd');
 
-        return $data->map(function ($d) use ($peta, $hotel30) {
+        // pengajuan extend / Hotel 30% yang masih menunggu approval: langkah extend* atau approval_hotel yang belum diputuskan
+        // dan belum ada penolakan pada jenis langkah yang sama (per jenis, jadi tiap extend dihitung sendiri)
+        $nomorDok = $data->map(fn ($d) => (string) (is_array($d) ? ($d['nomor_dokumen'] ?? '') : ($d->nomor_dokumen ?? '')))->filter()->unique()->values();
+        $menungguPerDok = $nomorDok->isEmpty() ? collect() : VerifStep::whereIn('id_doc', $nomorDok)
+            ->where(fn ($q) => $q->where('type', 'like', 'extend%')->orWhere('type', 'approval_hotel'))
+            ->get(['id_doc', 'type', 'status'])
+            ->groupBy('id_doc')
+            ->map(function ($langkah) {
+                $menunggu = $langkah->groupBy('type')->filter(
+                    fn ($l) => $l->contains(fn ($x) => $x->status === null) && !$l->contains(fn ($x) => in_array($x->status, ['rejected', 'reject'], true))
+                )->keys();
+
+                // jenis langkah yang ditolak (ada langkah rejected pada jenis itu): extend per nomor, dan hotel 30%
+                $ditolak = $langkah->groupBy('type')->filter(
+                    fn ($l) => $l->contains(fn ($x) => in_array($x->status, ['rejected', 'reject'], true))
+                )->keys();
+
+                return [
+                    'extend' => $menunggu->filter(fn ($t) => str_starts_with($t, 'extend'))->count(),
+                    'hotel30' => $menunggu->contains('approval_hotel') ? 1 : 0,
+                    'extend_ditolak' => $ditolak->filter(fn ($t) => str_starts_with($t, 'extend'))->count(),
+                    'hotel30_ditolak' => $ditolak->contains('approval_hotel') ? 1 : 0,
+                ];
+            });
+
+        // tujuan SPPD per SPPD (daftar nama tujuan, urut pembuatan) untuk kolom Tujuan di daftar
+        $tujuanPerSppd = $ids->isEmpty() ? collect() : DB::connection('mysql4')->table('tujuan_sppds')
+            ->whereIn('id_sppd', $ids)->orderBy('id')->get(['id_sppd', 'detail_tujuan', 'waktu_berangkat', 'waktu_kembali'])
+            ->groupBy('id_sppd')->map(fn ($g) => $g->filter(fn ($t) => $t->detail_tujuan)->map(fn ($t) => ['nama' => $t->detail_tujuan, 'berangkat' => $t->waktu_berangkat, 'tiba' => $t->waktu_kembali])->values()->all());
+
+        return $data->map(function ($d) use ($peta, $hotel30, $menungguPerDok, $tujuanPerSppd) {
             $id = (int) (is_array($d) ? ($d['id'] ?? 0) : $d->id);
             $n = (int) ($peta[$id] ?? 0);
             $h = (int) ($hotel30[$id] ?? 0);
+            $dok = (string) (is_array($d) ? ($d['nomor_dokumen'] ?? '') : ($d->nomor_dokumen ?? ''));
+            $m = $menungguPerDok->get($dok, ['extend' => 0, 'hotel30' => 0, 'extend_ditolak' => 0, 'hotel30_ditolak' => 0]);
             if (is_array($d)) {
-                return $d + ['jumlah_ekstend' => $n, 'jumlah_hotel30' => $h];
+                return $d + ['jumlah_ekstend' => $n, 'jumlah_hotel30' => $h, 'extend_menunggu' => $m['extend'], 'hotel30_menunggu' => $m['hotel30'], 'extend_ditolak' => $m['extend_ditolak'], 'hotel30_ditolak' => $m['hotel30_ditolak'], 'tujuan_daftar' => $tujuanPerSppd->get($id, [])];
             }
             $d->jumlah_ekstend = $n;
             $d->jumlah_hotel30 = $h;
+            $d->extend_menunggu = $m['extend'];
+            $d->hotel30_menunggu = $m['hotel30'];
+            $d->extend_ditolak = $m['extend_ditolak'];
+            $d->hotel30_ditolak = $m['hotel30_ditolak'];
+            $d->tujuan_daftar = $tujuanPerSppd->get($id, []);
 
             return $d;
         })->values();
@@ -317,7 +358,7 @@ class PengajuanController extends Controller
         return ['rkap_lainnya' => $teks !== '' ? mb_substr($teks, 0, 255) : null];
     }
 
-    /** isian hotel_oleh (sendiri|admin) dan transport_lokal (mandiri|vendor) per tujuan; kosong bila kolomnya belum ada */
+    /** isian hotel_oleh (sendiri|admin) dan transport_lokal (mandiri|vendor|kantor) per tujuan; kosong bila kolomnya belum ada */
     private function kolomHotelTransport(array $tujuan): array
     {
         $ada = \Illuminate\Support\Facades\Cache::remember('tujuan_sppds_has_hotel_transport', 300, fn () => Schema::connection('mysql4')->hasColumn('tujuan_sppds', 'hotel_oleh')
@@ -328,7 +369,7 @@ class PengajuanController extends Controller
 
         return [
             'hotel_oleh' => in_array($tujuan['hotel_oleh'] ?? 'sendiri', ['admin', 'tidak'], true) ? $tujuan['hotel_oleh'] : 'sendiri',
-            'transport_lokal' => ($tujuan['transport_lokal'] ?? 'mandiri') === 'vendor' ? 'vendor' : 'mandiri',
+            'transport_lokal' => in_array($tujuan['transport_lokal'] ?? 'mandiri', ['vendor', 'kantor'], true) ? $tujuan['transport_lokal'] : 'mandiri',
         ];
     }
 
@@ -630,7 +671,7 @@ class PengajuanController extends Controller
             $t->rincian_uang_muka = $rincian;
             $t->uang_muka = $rincian['total'];
             // perkiraan biaya per tujuan: komponen yang kosong (tarif master belum ada) dihitung 0, bukan membuat seluruh total NULL/0
-            $t->total_biaya = round((float) $t->fix_um + (float) $t->fix_tl + (float) $t->fix_us + (float) $t->fix_tiket + ($t->hotel_oleh === 'tidak' ? 0 : (float) $t->fix_hotel) + (float) $t->bbm, 2);
+            $t->total_biaya = round((float) $t->fix_um + ($t->transport_lokal === 'kantor' ? 0 : (float) $t->fix_tl) + (float) $t->fix_us + (float) $t->fix_tiket + ($t->hotel_oleh === 'tidak' ? 0 : (float) $t->fix_hotel) + (float) $t->bbm, 2);
             $t->termin = array_map(fn ($x) => (object) $x, $rincian['termin']);
         }
         if ($data) {
@@ -685,6 +726,7 @@ class PengajuanController extends Controller
                 $x->status_approval = $x->dibatalkan_at ? 'dibatalkan'
                     : ($langkah->contains(fn ($l) => in_array($l->status, ['rejected', 'reject'], true)) ? 'ditolak'
                     : ($e && $e->disetujui_at ? 'disetujui' : 'menunggu'));
+                $x->alasan_tidak_batal = $e ? $this->alasanTidakBisaBatalEkstend($e) : null;
                 $x->bisa_batal = !$x->dibatalkan_at && $e && $this->alasanTidakBisaBatalEkstend($e) === null;
             }
         }
@@ -709,7 +751,6 @@ class PengajuanController extends Controller
         $data['tujuan_sppd'] = $tujuans;
         $data['current_type']=UnderReview::where('id', $id)->first()->current_type ?? null;
 
-        $data['check_doc'] = CheklistDoc::where('id_sppd', $id)->get();
 
         // Sum in the same query so realisasi_biaya (which rebuilds hitungan_biaya) is read only once
         $rb = !$this->hasRealisasi($id) ? collect() : RealisasiBiaya::where('id_sppd', $id)
@@ -735,6 +776,24 @@ class PengajuanController extends Controller
                     $peta[$x->jenis][] = $item;
                 }
                 $r->rincian = $peta;
+            }
+        }
+        // Hotel 30%: 30% dari rate hotel per malam (hitungan_biaya) x jumlah malam pada rentang klaim, per tujuan yang punya pengajuan
+        if ($rb->isNotEmpty()) {
+            $klaim30 = TigaPuluh::whereIn('id_tujuan', $rb->pluck('id_tujuan'))->get()->keyBy('id_tujuan');
+            if ($klaim30->isNotEmpty()) {
+                $rateHotel = DB::connection('mysql4')->table('hitungan_biaya')->where('id_sppd', $id)->pluck('rate_hotel', 'id');
+                foreach ($rb as $r) {
+                    $k = $klaim30->get($r->id_tujuan);
+                    if (!$k) {
+                        continue;
+                    }
+                    $malam = collect($k->daftarRentang())->sum(fn ($x) => max(0, (int) round((strtotime($x['selesai']) - strtotime($x['mulai'])) / 86400)));
+                    $rate = (float) ($rateHotel[$r->id_tujuan] ?? 0);
+                    $r->hotel30_malam = $malam;
+                    $r->hotel30_rate = $rate;
+                    $r->hotel30 = round(0.3 * $rate * $malam, 2);
+                }
             }
         }
         $data['realisasi_biaya'] = $rb;
@@ -829,20 +888,15 @@ class PengajuanController extends Controller
         if ($tolak = $this->tolakBilaVoid(Sppd::where('nomor_dokumen', $id_doc)->first())) {
             return $tolak;
         }
-        if ($request->type == 'check_document') {
-
-            if (CheklistDokRealisasi::where('id_sppd', Sppd::where('nomor_dokumen', $id_doc)->first()->id)->delete()) {
-                $c = $request->check_doc;
-                for ($i = 0; $i < count($c); $i++) {
-                    CheklistDokRealisasi::insert([
-                        'id_sppd' => Sppd::where('nomor_dokumen', $id_doc)->first()->id,
-                        'id_doc' => $c[$i]['id_doc'],
-                        'status' => $c[$i]['status'],
-                    ]);
-                }
-            }
+        // realisasi yang sudah ditolak menunggu perbaikan admin: langkah realisasi berikutnya tidak bisa disetujui sebelum realisasi dikirim ulang
+        if (in_array($request->type, ['check_document', 'verif_document', 'verif_realisasi'], true) && $request->status === 'approve'
+            && VerifStep::where('id_doc', $id_doc)->whereIn('type', ['check_document', 'verif_document', 'verif_realisasi'])->whereIn('status', ['rejected', 'reject'])->exists()) {
+            return response()->json(['success' => false, 'message' => 'Realisasi ini sudah ditolak dan menunggu perbaikan admin, sehingga belum bisa disetujui.'], 422);
         }
-        $verif = VerifStep::where('id_employe', Employe::employeId())->where('id_doc',  $id_doc)->where('status', NULL)->orderBy('step')->limit(1)->first();
+        $verif = VerifStep::where('id_employe', Employe::employeId())->where('id_doc',  $id_doc)->where('status', NULL)
+            // tanda tangan pelaksana pada daftar rincian pengeluaran riil: pastikan langkah itu yang disetujui, bukan langkah lain milik orang yang sama
+            ->when($request->type === 'rill_pelaksana', fn ($q) => $q->where('type', 'rill_pelaksana'))
+            ->orderBy('step')->limit(1)->first();
         $verif->status = $request->status;
         $verif->ket = $request->catatan_persetujuan;
         $contentHash = null;
@@ -858,11 +912,215 @@ class PengajuanController extends Controller
             if ($request->status === 'approve') {
                 // paraf/TTE baru: PDF jenis ini dibuat ulang dari isi terbaru saat dibuka
                 SuratTteService::forgetStoredPdfs($id_doc, $verif->type);
+                // langkah yang sudah disetujui tetapi nomornya di belakang langkah ini (mis. "Dibuat oleh" rill) ikut menyambung rantai hash
+                SuratTteService::hitungUlangRantaiSesudah((string) $id_doc, (int) $verif->step);
+            }
+            if ($verif->type === 'rill_pelaksana' && $request->status === 'approve' && ($sppdRill = Sppd::where('nomor_dokumen', $id_doc)->first())) {
+                \App\Services\Sppd\PernyataanRillService::stempel($sppdRill, ['rill_pelaksana']);
             }
             if ($verif->type === 'extend' || str_starts_with((string) $verif->type, 'extend-')) {
                 $this->selesaikanEkstend((string) $id_doc, (string) $verif->type);
             }
+            // realisasi ditolak (cek dokumen, verifikasi dokumen, atau verifikasi realisasi): langkah yang ditolak tetap berstatus rejected, langkah berikutnya
+            // tidak diteruskan (view under_review tidak memasukkannya ke antrean), dan langkah lain (mis. rill pelaksana) tidak diubah.
+            // Pengaju dan pelaksana dikabari lewat notifikasi (Peristiwa::langkahSelesai); admin memperbaiki lalu mengirim ulang realisasi.
+            if ($request->status === 'rejected' && in_array($verif->type, ['check_document', 'verif_document', 'verif_realisasi'], true) && ($sppdTolak = Sppd::where('nomor_dokumen', $id_doc)->first())) {
+                $oleh = (string) (Employe::where('employe_id', Employe::employeId())->value('first_name') ?? '');
+                $tahap = ['check_document' => 'Cek dokumen', 'verif_document' => 'Verifikasi dokumen', 'verif_realisasi' => 'Verifikasi realisasi'][$verif->type];
+                $catatan = trim((string) $verif->ket);
+                $this->catatLogSppd((int) $sppdTolak->id, [$this->potongLog("Realisasi ditolak pada {$tahap}" . ($oleh !== '' ? " oleh {$oleh}" : '') . ($catatan !== '' ? ": {$catatan}" : '') . '. Menunggu perbaikan oleh admin.')]);
+            }
             return new PostResource(true, 'success', []);
+        }
+    }
+
+    // ---------- Daftar rincian pengeluaran riil (surat pernyataan rill): template di form realisasi dan tanda tangan digital ----------
+
+    /** pelaksana SPPD, pengaju, atau AdminSPPD yang boleh menandatangani surat pernyataan rill secara digital */
+    private function bolehTtdRill($sppd): bool
+    {
+        $me = (string) Employe::employeId();
+
+        return $me !== '' && ((string) $sppd->employe_id === $me || (string) $sppd->submitted_by === $me || in_array('AdminSPPD', auth()->user()->roles ?? [], true));
+    }
+
+    private function identitasPenandaTangan(string $employeId): array
+    {
+        return [
+            'nama' => (string) (Employe::where('employe_id', $employeId)->value('first_name') ?? ''),
+            'jabatan' => (string) (DB::table('struktur_lengkap_oke')->where('employe_id', $employeId)->value('position_name') ?? ''),
+        ];
+    }
+
+    /** siapa yang akan menandatangani (pengguna yang sedang masuk) dan apakah ia pelaksana SPPD, dipakai untuk menentukan kolom tanda tangan di surat */
+    function penandaTanganRill($id)
+    {
+        $sppd = Sppd::find($id);
+        if (!$sppd) {
+            return response()->json(['success' => false, 'message' => 'SPPD tidak ditemukan.'], 404);
+        }
+        $me = (string) Employe::employeId();
+        $ident = $this->identitasPenandaTangan($me);
+
+        return new PostResource(true, 'success', $ident + [
+            'adalah_pelaksana' => (string) $sppd->employe_id === $me,
+            'boleh' => $this->bolehTtdRill($sppd),
+            'pelaksana_tamu' => Hotel30TamuController::adalahTamu($sppd->employe_id),
+            'pelaksana_nama' => (string) $sppd->nama,
+            'pelaksana_jabatan' => (string) $sppd->jabatan,
+        ]);
+    }
+
+    /**
+     * Langkah approval tanda tangan daftar rincian pengeluaran riil (surat pernyataan rill digital): rill_admin ("Dibuat oleh", pengaju,
+     * langsung disetujui dan bertanda tangan) lalu rill_pelaksana (pelaksana SPPD, menunggu; langkah pertama sebelum rantai realisasi).
+     * Harus dibuat SEBELUM realisasi disimpan: trigger realisasi menambahkan rantai approval realisasi setelah langkah terakhir yang ada.
+     * Pelaksana yang sama dengan pengaju langsung disetujui juga. Langkah lama dihapus (beserta token email yang belum dipakai).
+     * @return string[] tipe langkah yang sudah disetujui dan perlu distempel pada PDF
+     */
+    private function buatLangkahRill($sppd, bool $digital): array
+    {
+        $this->hapusLangkahRill($sppd);
+        if (!$digital) {
+            return [];
+        }
+        $doc = (string) $sppd->nomor_dokumen;
+        $me = (string) Employe::employeId();
+        $ident = $this->identitasPenandaTangan($me);
+        $hash = SuratTteService::sppdContentHash($doc);
+        // rantai realisasi lama dihapus lebih dulu (trigger realisasi menghapusnya juga, aturan hapus_tipe): kalau tidak, nomor langkah rill
+        // melanjutkan dari nomor rantai lama dan muncul celah (mis. 1, 2, 8, 9)
+        VerifStep::where('id_doc', $doc)->whereIn('type', ['check_document', 'verif_document', 'verif_realisasi'])->delete();
+        $step = (int) VerifStep::where('id_doc', $doc)->max('step');
+        $tamu = Hotel30TamuController::adalahTamu($sppd->employe_id);
+        $sama = !$tamu && (string) $sppd->employe_id === $me;
+
+        $buat = function (string $tipe, string $idEmploye, ?string $jabatan, bool $setuju) use ($doc, $hash, &$step) {
+            $v = new VerifStep();
+            $v->id_employe = $idEmploye;
+            $v->id_current_position = $jabatan;
+            $v->id_doc = $doc;
+            $v->step = ++$step;
+            $v->type = $tipe;
+            $v->status = $setuju ? 'approve' : null;
+            $v->ket = null;
+            if ($setuju) {
+                $v->signature = $this->signApproval($doc, $v, $hash);
+                if (($rantai = SuratTteService::chainUntukSimpan($v, $hash)) !== null) {
+                    $v->chain_sha256 = $rantai;
+                }
+            }
+            $v->save();
+        };
+        $buat('rill_admin', $me, $ident['jabatan'], true);
+        if ($tamu) {
+            $buat('rill_pelaksana', '-', (string) $sppd->jabatan, false);
+
+            return ['rill_admin'];
+        }
+        if ($sama) {
+            $buat('rill_pelaksana', $me, $ident['jabatan'], true);
+
+            return ['rill_admin', 'rill_pelaksana'];
+        }
+        $buat('rill_pelaksana', (string) $sppd->employe_id, (string) $sppd->jabatan, false);
+
+        return ['rill_admin'];
+    }
+
+    /** keterangan tambahan untuk cek dokumen: surat pernyataan rill yang ditandatangani digital (lewat langkah approval), satu kalimat */
+    private function statusTtdRill($idSppd): string
+    {
+        $sppd = Sppd::where('id', $idSppd)->first(['nomor_dokumen', 'nama']);
+        if (!$sppd) {
+            return '';
+        }
+        $langkah = VerifStep::where('id_doc', $sppd->nomor_dokumen)->whereIn('type', ['rill_admin', 'rill_pelaksana'])->orderByDesc('id')->get()->keyBy('type');
+        $pelaksana = $langkah->get('rill_pelaksana');
+        if (!$pelaksana) {
+            return '';
+        }
+        $admin = $langkah->get('rill_admin');
+        $dibuat = $admin ? (string) (Employe::where('employe_id', $admin->id_employe)->value('first_name') ?? '') : '';
+        $nama = (string) $sppd->nama;
+        $awal = $dibuat !== '' ? ' (TTE digital: dibuat oleh ' . $dibuat : ' (TTE digital';
+        if ($pelaksana->status === 'approve') {
+            return $awal . ($dibuat !== '' ? ' dan ditandatangani oleh ' : ', ditandatangani oleh ') . $nama . ')';
+        }
+
+        return $awal . ($pelaksana->status === null ? ', menunggu tanda tangan ' : ', ditolak oleh ') . $nama . ')';
+    }
+
+    /**
+     * Extend / Hotel 30% diajukan atau diubah setelah realisasi diajukan: urutan approval harus SPPD -> extend -> hotel -> rill -> realisasi.
+     * Langkah rill pelaksana dan rantai realisasi (cek dokumen, verifikasi dokumen, verifikasi realisasi) tetap ada tetapi dibuat ulang
+     * di belakang langkah terakhir dengan status kembali menunggu (nomor lanjut tanpa celah, id baru supaya giliran review mengikuti urutan).
+     * "Dibuat oleh" (rill_admin) tidak disentuh: tetap disetujui, supaya nomor langkah dan hash rantai tanda tangannya tidak berubah.
+     */
+    private function susunUlangRantaiRealisasi($sppd): void
+    {
+        $doc = (string) $sppd->nomor_dokumen;
+        $fase = VerifStep::where('id_doc', $doc)->whereIn('type', ['rill_admin', 'rill_pelaksana', 'check_document', 'verif_document', 'verif_realisasi'])
+            ->orderBy('step')->orderBy('id')->get();
+        if ($fase->isEmpty()) {
+            return;
+        }
+        DB::connection('esign')->transaction(function () use ($doc, $fase) {
+            $idPelaksana = $fase->where('type', 'rill_pelaksana')->pluck('id');
+            if ($idPelaksana->isNotEmpty()) {
+                // tautan email pelaksana non-karyawan yang belum dipakai tidak berlaku lagi; kirim ulang lewat menu pengajuan
+                DB::connection('esign')->table('hotel30_tokens')->whereIn('id_step', $idPelaksana)->whereNull('dipakai_at')->delete();
+            }
+            // langkah lain yang masih menunggu (extend, hotel) dirapatkan nomornya mengikuti langkah sebelumnya (celah bekas langkah yang dihapus hilang);
+            // langkah yang sudah diputuskan tidak diubah nomornya
+            $step = 0;
+            foreach (VerifStep::where('id_doc', $doc)->whereNotIn('id', $fase->pluck('id'))->orderBy('step')->orderBy('id')->get() as $lain) {
+                if ($lain->status !== null) {
+                    $step = (int) $lain->step;
+                    continue;
+                }
+                $step++;
+                if ((int) $lain->step !== $step) {
+                    VerifStep::where('id', $lain->id)->update(['step' => $step]);
+                }
+            }
+            $stepRillAdmin = null;
+            foreach ($fase as $f) {
+                if ($f->type === 'rill_admin' && $f->status === 'approve') {
+                    // "Dibuat oleh" tetap disetujui: pindah nomor saja (id dan tanda tangan sama; hapus + sisip agar trigger log tidak terpicu)
+                    $atribut = $f->getAttributes();
+                    $atribut['step'] = ++$step;
+                    $stepRillAdmin = $step;
+                    DB::connection('esign')->table('verif_steps')->where('id', $f->id)->delete();
+                    DB::connection('esign')->table('verif_steps')->insert($atribut);
+                    continue;
+                }
+                $baru = new VerifStep();
+                $baru->id_employe = $f->id_employe;
+                $baru->id_current_position = $f->id_current_position;
+                $baru->id_doc = $doc;
+                $baru->step = ++$step;
+                $baru->type = $f->type;
+                $baru->status = null;
+                $baru->ket = null;
+                $f->delete();
+                $baru->save();
+            }
+            if ($stepRillAdmin !== null) {
+                SuratTteService::hitungUlangRantaiSesudah($doc, $stepRillAdmin - 1);
+            }
+        });
+        SuratTteService::forgetStoredPdfs($doc, 'verif_realisasi');
+        $this->catatLogSppd((int) $sppd->id, [$this->potongLog('Pengajuan extend/Hotel 30% berubah: approval rill pelaksana dan realisasi diulang dari awal di belakang langkah terbaru.')]);
+    }
+
+    private function hapusLangkahRill($sppd): void
+    {
+        $doc = (string) $sppd->nomor_dokumen;
+        $id = VerifStep::where('id_doc', $doc)->whereIn('type', \App\Services\Sppd\PernyataanRillService::TIPE)->pluck('id');
+        if ($id->isNotEmpty()) {
+            DB::connection('esign')->table('hotel30_tokens')->whereIn('id_step', $id)->whereNull('dipakai_at')->delete();
+            VerifStep::whereIn('id', $id)->delete();
         }
     }
 
@@ -1011,7 +1269,8 @@ class PengajuanController extends Controller
     {
         $hasil = [];
         $galat = fn (string $pesan) => response()->json(['success' => false, 'message' => $pesan], 422);
-        $labelBerkas = ['etiket' => 'Tiket', 'boarding' => 'Boarding pass'];
+        // berkas tanpa jumlah; 'pengesahan' (pengesahan pejabat yang dikunjungi) berdiri sendiri, tidak terikat baris tiket
+        $labelBerkas = ['etiket' => 'Tiket', 'boarding' => 'Boarding pass', 'pengesahan' => 'Pengesahan pejabat yang dikunjungi', 'pernyataan' => 'Surat pernyataan rill'];
         foreach ((array) $request->tujuan_realisasi as $i => $tr) {
             $no = $i + 1;
             $tiketSudahDiUmum = ProsesTiket::where('id_tujuan', $tr['id'] ?? 0)->where('file', '<>', '')->exists();
@@ -1048,6 +1307,10 @@ class PengajuanController extends Controller
                     $hasil[$i][$jenis][] = ['urut' => $urut, 'keterangan' => mb_substr(trim((string) ($item['keterangan'] ?? '')), 0, 150), 'jumlah' => $jumlah, 'baca' => $baca];
                 }
             }
+            // pengesahan pejabat yang dikunjungi wajib untuk setiap tujuan
+            if (empty($hasil[$i]['pengesahan'])) {
+                return [$galat("Pengesahan pejabat yang dikunjungi tujuan ke-{$no} wajib diunggah."), []];
+            }
             // tiap baris tiket berjumlah > 0 wajib punya tiket (kecuali sudah diupload divisi umum) dan boarding pass; berkas tanpa jumlah ditolak
             $punya = fn (string $jenis, int $n) => (bool) array_filter($hasil[$i][$jenis], fn ($x) => $x['urut'] === $n + 1);
             foreach ($jumlahTiket as $n => $jumlah) {
@@ -1056,13 +1319,18 @@ class PengajuanController extends Controller
                     return [$galat('Boarding pass tiket baris ' . ($n + 1) . " tujuan ke-{$no} wajib diunggah."), []];
                 }
             }
-            foreach (array_keys($labelBerkas) as $jenis) {
+            foreach (['etiket', 'boarding'] as $jenis) {
                 foreach ($hasil[$i][$jenis] as $x) {
                     if (($jumlahTiket[$x['urut'] - 1] ?? 0) <= 0) {
                         return [$galat('Isi jumlah tiket baris ' . $x['urut'] . " tujuan ke-{$no} untuk berkas {$labelBerkas[$jenis]} yang diunggah."), []];
                     }
                 }
             }
+        }
+
+        // surat pernyataan rill wajib, satu per SPPD (disimpan pada tujuan pertama)
+        if (empty($hasil[array_key_first($hasil)]['pernyataan'] ?? null)) {
+            return [$galat('Surat pernyataan rill wajib diunggah.'), []];
         }
 
         return [null, $hasil];
@@ -1106,6 +1374,16 @@ class PengajuanController extends Controller
     }
 
     // realisasi
+    /** transportasi lokal tujuan ini tidak dihitung di realisasi: admin memilih vendor atau kendaraan kantor (tujuan_sppds.transport_lokal); false bila kolomnya belum ada */
+    private function transportLokalTidakDihitung(int $idTujuan): bool
+    {
+        if (!$this->kolomHotelTransport([])) {
+            return false;
+        }
+
+        return TujuanSppd::where('id', $idTujuan)->whereIn('transport_lokal', ['vendor', 'kantor'])->exists();
+    }
+
     function submitRealisasi(Request $request)
     {
         if ($tolak = $this->tolakBilaVoid(Sppd::find($request->id_sppd))) {
@@ -1130,8 +1408,30 @@ class PengajuanController extends Controller
         if (!$docBaru && !$lamaRealisasi) {
             return response()->json(['success' => false, 'message' => 'Laporan dan dokumen pendukung wajib diunggah.'], 422);
         }
+        // surat pernyataan rill: digital (tanda tangan masuk langkah approval, tanpa upload manual) atau berkas unggahan sendiri
+        $sppdRill = Sppd::find($request->id_sppd);
+        $berkasRillBaru = !empty($request->tujuan_realisasi[0]['rincian']['pernyataan'][0]['bukti']);
+        $rillDigital = $request->boolean('rill_digital');
+        $stempelRill = [];
+        $pesanRill = null;
+        if ($rillDigital) {
+            if (!$this->bolehTtdRill($sppdRill)) {
+                return response()->json(['success' => false, 'message' => 'Hanya pengaju SPPD, pelaksana, atau AdminSPPD yang dapat memilih tanda tangan digital.'], 422);
+            }
+            if (!$berkasRillBaru) {
+                return response()->json(['success' => false, 'message' => 'Dokumen daftar rincian pengeluaran riil untuk tanda tangan digital belum dibuat.'], 422);
+            }
+            if (Hotel30TamuController::adalahTamu($sppdRill->employe_id)) {
+                $request->validate(['email_rill' => 'required|email|max:150']);
+            }
+        }
         if ($lamaRealisasi) {
             Realisasi::where('id_sppd', $request->id_sppd)->delete();
+        }
+        if ($rillDigital) {
+            $stempelRill = $this->buatLangkahRill($sppdRill, true);
+        } elseif ($berkasRillBaru) {
+            $this->hapusLangkahRill($sppdRill); // diganti unggahan manual: tanda tangan digital lama tidak berlaku lagi
         }
         $fileName = $docBaru ? 'realisasi/' . $request->id_sppd . '.pdf' : $lamaRealisasi->doc_file;
         $docTersimpan = $docBaru
@@ -1143,6 +1443,10 @@ class PengajuanController extends Controller
             $realisasi->submitted_by = Employe::employeId();
             $realisasi->doc_file = $fileName;
             if ($realisasi->save()) {
+                // laporan yang diubah (dihapus lalu disisipkan ulang) membuat trigger menulis "Membuat Laporan Realisasi" lagi: tandai sebagai pembaruan
+                if ($lamaRealisasi) {
+                    $this->gantiAtauCatatLog((int) $request->id_sppd, 'Membuat Laporan Realisasi', 'Memperbarui Laporan Realisasi');
+                }
                 $tujuan_realisasi = $request->tujuan_realisasi;
                 for ($i = 0; $i < count($tujuan_realisasi); $i++) {
                     if (RealisasiTujuan::where('id_tujuan', $tujuan_realisasi[$i]['id'])->exists()) {
@@ -1152,6 +1456,13 @@ class PengajuanController extends Controller
                     $total = [];
                     foreach (self::RINCIAN_REALISASI as $jenis => [, $kolomTotal]) {
                         $total[$kolomTotal] = $rincian !== null ? array_sum(array_column($rincian[$i][$jenis] ?? [], 'jumlah')) : ($tujuan_realisasi[$i][$kolomTotal] ?? 0);
+                    }
+                    // transport lokal dengan vendor atau kendaraan kantor (pilihan admin pada pengajuan) tidak dihitung dan tidak disimpan di realisasi, walau ada bukti yang diunggah
+                    if ($this->transportLokalTidakDihitung((int) $tujuan_realisasi[$i]['id'])) {
+                        $total['rill_t_lokal'] = 0;
+                        if ($rincian !== null) {
+                            $rincian[$i]['t_lokal'] = [];
+                        }
                     }
                     if ($rincian !== null) {
                         $this->simpanRincianRealisasi((int) $request->id_sppd, (int) $tujuan_realisasi[$i]['id'], $rincian[$i] ?? []);
@@ -1167,7 +1478,14 @@ class PengajuanController extends Controller
                         'rill_wt' => date('Y-m-d H:i:s', strtotime($tujuan_realisasi[$i]['rill_wt'])),
                     ]);
                 }
-                return new PostResource(true, 'success', []);
+                if ($stempelRill) {
+                    \App\Services\Sppd\PernyataanRillService::stempel($sppdRill, $stempelRill);
+                }
+                if ($rillDigital && Hotel30TamuController::adalahTamu($sppdRill->employe_id)) {
+                    [, $pesanRill] = RillTamuController::buatDanKirim((int) $request->id_sppd, (string) $request->input('email_rill'));
+                }
+
+                return new PostResource(true, 'success', ['rill_digital' => $rillDigital, 'rill_pesan' => $pesanRill]);
             }
         } else {
             return new PostResource(false, 'error', []);
@@ -2149,7 +2467,7 @@ class PengajuanController extends Controller
         return new PostResource(true, 'list data sppd', $data);
     }
 
-    function dataDashboard()
+    function dataDashboard(Request $request)
     {
         // The dasboard, groupByKar and realisasi_rkap views each rebuild list_sppd and realisasi_biaya
         // (~1.5s apiece), so read both once and aggregate here the same way the views do
@@ -2175,7 +2493,8 @@ class PengajuanController extends Controller
             ];
         })->sortByDesc('budget')->values();
 
-        $year = (string) now()->year;
+        // tahun yang ditampilkan: parameter ?tahun= (empat angka), bawaan tahun berjalan
+        $year = preg_match('/^\d{4}$/', (string) $request->query('tahun')) ? (string) $request->query('tahun') : (string) now()->year;
         $now = now()->format('Y-m-d H:i:s');
         $verifiedThisYear = $verified->filter(fn ($s) => substr((string) $s->mulai_tugas, 0, 4) === $year);
         $data = [];
@@ -2186,14 +2505,16 @@ class PengajuanController extends Controller
         $data['dashboard']['selesai'] = $verifiedThisYear->count();
         $data['dashboard']['total_aktual'] = $verifiedThisYear->sum(fn ($s) => $rillSppd->get($s->id) ?? 0);
 
-        // tahun is a YEAR column (whereYear would wrap it in YEAR() and match nothing); show the latest year whose RKAP is filled in
-        $tahunRkap = DB::connection('mysql4')->table('renbis')->where('rkap', '>', 0)->max('tahun');
+        // tahun is a YEAR column (whereYear would wrap it in YEAR() and match nothing); RKAP tahun yang dipilih (bawaan tahun berjalan)
+        $tahunRkap = (int) $year;
         $rkap = DB::connection('mysql4')->table('renbis')->where('tahun', $tahunRkap)->get();
+        $data['tahun'] = (int) $year;
         $data['tahun_rkap'] = $tahunRkap;
         $data['label'] = $rkap->pluck('renbis')->all();
         $data['value'] = $rkap->map(fn ($r) => $r->rkap ? $rillRkap->get($r->id, 0) / $r->rkap * 100 : null)->all();
 
-        $data['groupKar'] = $perKaryawan($verified, fn ($s) => $s->nama)->values();
+        // peringkat karyawan: SPPD terverifikasi yang berangkat pada tahun yang dipilih
+        $data['groupKar'] = $perKaryawan($verifiedThisYear, fn ($s) => $s->nama)->values();
         return new PostResource(true, 'dashboard', $data);
     }
 
@@ -2286,15 +2607,82 @@ class PengajuanController extends Controller
                 ->map(fn ($r) => ['employe_id' => $r->employe_id, 'nama' => trim($r->first_name), 'jabatan' => $r->position_name])->values(),
             'manajer_keuangan' => $pemegang(['Manajer Keuangan']),
             'dir_keuangan' => $pemegang(['Direktur Umum dan Keuangan'], 6),
+            'dir_utama' => $pemegang(['Direktur Utama']),
         ]);
+    }
+
+    /**
+     * Data untuk cetak dokumen lengkap (admin): daftar penerima di Divisi Keuangan (dipilih sebelum cetak), penyerah (pengguna yang mencetak),
+     * dan penerima bawaan (staf Keuangan pemegang role VerifDoc).
+     */
+    function infoSerahTerima()
+    {
+        $db = DB::connection('mysql4');
+        $nama = fn ($r) => ['employe_id' => $r->employe_id, 'nama' => trim((string) $r->first_name), 'jabatan' => $r->position_name];
+        $penerima = $db->table('ptpemaco_apam.struktur_lengkap_oke as s')->join('ptpemaco_apam.employees as e', 'e.employe_id', '=', 's.employe_id')
+            ->where('s.employe_active', 1)
+            ->where(fn ($w) => $w->where('s.organization_name', 'Divisi Keuangan')
+                ->orWhere('s.position_name', 'like', 'Manajer Keuangan%')
+                ->orWhere('s.position_name', 'like', 'Supervisor Keuangan%')
+                ->orWhere('s.position_name', 'like', 'Staf Keuangan%'))
+            ->orderByRaw("CASE WHEN s.position_name LIKE 'Manajer%' THEN 1 WHEN s.position_name LIKE 'Supervisor%' THEN 2 ELSE 3 END")
+            ->orderBy('s.position_name')->orderBy('e.first_name')
+            ->get(['s.employe_id', 'e.first_name', 's.position_name'])->map($nama)->values();
+        $saya = Employe::employeId();
+        $rSaya = $db->table('ptpemaco_apam.struktur_lengkap_oke as s')->join('ptpemaco_apam.employees as e', 'e.employe_id', '=', 's.employe_id')
+            ->where('s.employe_id', $saya)->first(['s.employe_id', 'e.first_name', 's.position_name']);
+        $bawaan = $db->table('ptpemaco_apam.users')->where('roles', 'like', '%"VerifDoc"%')->value('employe_id');
+
+        return new PostResource(true, 'success', [
+            'penerima' => $penerima,
+            'penyerah' => $rSaya ? $nama($rSaya) : ['employe_id' => $saya, 'nama' => '', 'jabatan' => ''],
+            'penerima_bawaan' => $penerima->firstWhere('employe_id', $bawaan)['employe_id'] ?? ($penerima->first()['employe_id'] ?? null),
+        ]);
+    }
+
+    /**
+     * Berkas unggahan milik SPPD ini yang ikut dicetak (laporan kegiatan dan foto, surat pernyataan rill), dikirim sebagai base64 karena
+     * berkas statis tidak bisa dibaca peramban lintas domain. Path berasal dari database, bukan dari masukan pengguna.
+     */
+    function berkasCetak($id)
+    {
+        $sppd = Sppd::find($id);
+        if (!$sppd) {
+            return response()->json(['success' => false, 'message' => 'SPPD tidak ditemukan.'], 404);
+        }
+        $disk = Storage::disk('public_sppd');
+        $baca = function (?string $path) use ($disk) {
+            if (!$path || !$disk->exists($path)) {
+                return null;
+            }
+            $ukuran = $disk->size($path);
+            $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+            $tipe = ['pdf' => 'application/pdf', 'png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg'][$ext] ?? null;
+            if ($tipe === null || $ukuran > 25 * 1024 * 1024) {
+                return ['nama' => basename($path), 'dilewati' => $tipe === null ? 'jenis berkas tidak didukung' : 'berkas lebih dari 25 MB'];
+            }
+
+            return ['nama' => basename($path), 'tipe' => $tipe, 'b64' => base64_encode($disk->get($path))];
+        };
+        $laporan = Realisasi::where('id_sppd', $id)->value('doc_file');
+        $idTujuan = TujuanSppd::where('id_sppd', $id)->pluck('id');
+        $pernyataan = $this->adaTabelRincianRealisasi() && $idTujuan->isNotEmpty()
+            ? DB::connection('mysql4')->table('realisasi_rincian')->whereIn('id_tujuan', $idTujuan)->where('jenis', 'pernyataan')->whereNotNull('bukti')->orderBy('id')->value('bukti')
+            : null;
+
+        return new PostResource(true, 'success', ['laporan' => $baca($laporan), 'pernyataan' => $baca($pernyataan)]);
     }
 
     /** batas tanggal akhir extend: hari terakhir SPPD (tanggal kembali terakhir seluruh tujuan awal) + maks_hari_extend hari; null bila SPPD tak punya tujuan */
     private function batasAkhirEkstend(int $idSppd): ?string
     {
+        $maks = (int) config('sppd.maks_hari_extend', 0);
+        if ($maks <= 0) {
+            return null; // extend tanpa batas hari
+        }
         $akhir = TujuanSppd::where('id_sppd', $idSppd)->max('waktu_kembali');
 
-        return $akhir ? date('Y-m-d', strtotime(date('Y-m-d', strtotime((string) $akhir)) . ' +' . (int) config('sppd.maks_hari_extend', 5) . ' days')) : null;
+        return $akhir ? date('Y-m-d', strtotime(date('Y-m-d', strtotime((string) $akhir)) . ' +' . $maks . ' days')) : null;
     }
 
     /**
@@ -2332,7 +2720,7 @@ class PengajuanController extends Controller
         $ekstendAkhir = EkstendProses::aktif()
             ? Ekstend::whereIn('id_tujuan', $data->pluck('id'))->where('tipe', 'perpanjang')->whereNotNull('disetujui_at')->selectRaw('id_tujuan, max(`end`) as akhir, count(*) as banyak')->groupBy('id_tujuan')->get()->keyBy('id_tujuan')
             : collect();
-        $maksHari = (int) config('sppd.maks_hari_extend', 5);
+        $maksHari = (int) config('sppd.maks_hari_extend', 0);
         $hariTerpakai = $this->hariEkstendTerpakai((int) $id);
         $batasAkhir = $this->batasAkhirEkstend((int) $id);
         // extend yang sudah diajukan (untuk ditandai di kalender form extend): menunggu, disetujui, dan extend lama; yang dibatalkan/ditolak tidak ditampilkan
@@ -2448,7 +2836,7 @@ class PengajuanController extends Controller
             if (!ListSppdRingan::where('id', (int) TujuanSppd::where('id', $idTujuan)->value('id_sppd'))->where('current_status', 'signed')->exists()) {
                 return response()->json(['success' => false, 'message' => 'Extend hanya bisa diajukan untuk SPPD yang sudah di-approve.'], 422);
             }
-            $maks = (int) config('sppd.maks_hari_extend', 5);
+            $maks = (int) config('sppd.maks_hari_extend', 0);
             $idSppdEx = (int) TujuanSppd::where('id', $idTujuan)->value('id_sppd');
             $terpakai = $this->hariEkstendTerpakai($idSppdEx, $sedangMenunggu ? [(int) $sedangMenunggu->id] : (clone $ganti)->pluck('id')->all());
             $hariBaru = (int) floor((strtotime((string) $request->end) - strtotime((string) $request->start)) / 86400) + 1;
@@ -2460,7 +2848,7 @@ class PengajuanController extends Controller
             if ($batasAkhir && date('Y-m-d', strtotime((string) $request->end)) > $batasAkhir) {
                 return response()->json(['success' => false, 'message' => "Tanggal akhir extend maksimal {$maks} hari setelah hari terakhir SPPD, yaitu sampai " . date('d-m-Y', strtotime($batasAkhir)) . '.'], 422);
             }
-            if ($terpakai + $hariBaru > $maks) {
+            if ($maks > 0 && $terpakai + $hariBaru > $maks) {
                 $sisa = max(0, $maks - $terpakai);
 
                 return response()->json(['success' => false, 'message' => "Total extend maksimal {$maks} hari per SPPD. Sudah dipakai {$terpakai} hari (sisa {$sisa} hari), pengajuan ini {$hariBaru} hari. Batalkan extend sebelumnya bila ingin menambah."], 422);
@@ -2500,6 +2888,10 @@ class PengajuanController extends Controller
         }
 
         if ($ekstend->save()) {
+            if ($sppdEks = Sppd::find((int) TujuanSppd::where('id', $idTujuan)->value('id_sppd'))) {
+                $this->susunUlangRantaiRealisasi($sppdEks);
+            }
+
             return new PostResource(true, 'success', []);
         } else {
             return new PostResource(false, 'error', []);
@@ -2535,6 +2927,7 @@ class PengajuanController extends Controller
                 $reset['chain_sha256'] = null;
             }
             VerifStep::where('id_doc', $sppd->nomor_dokumen)->where('type', $tipeLangkah)->update($reset);
+            $this->susunUlangRantaiRealisasi($sppd);
             SuratTteService::forgetStoredPdfs($sppd->nomor_dokumen, $tipeLangkah);
             $this->catatLogSppd((int) $sppd->id, [$this->potongLog(($e->no_urut ? 'Extend-' . $e->no_urut : 'Extend') . ' diubah (belum disetujui): ' . EkstendProses::judul($e) . '. Approval diulang.')]);
         }
@@ -2677,6 +3070,11 @@ class PengajuanController extends Controller
             || ProsesTiket::withoutGlobalScopes()->where('id_ekstend', $e->id)->exists()
             || ($this->adaTabelTermin() && ProsesTermin::withoutGlobalScopes()->where('id_ekstend', $e->id)->exists())) {
             return 'Extend ini sudah diproses divisi umum/keuangan sehingga tidak bisa dibatalkan.';
+        }
+        // realisasi SPPD sudah diverifikasi (langkah verif_realisasi disetujui): extend tidak bisa dibatalkan lagi
+        $noDok = Sppd::where('id', EkstendProses::idSppd($e))->value('nomor_dokumen');
+        if ($noDok && VerifStep::where('id_doc', $noDok)->where('type', 'verif_realisasi')->where('status', 'approve')->exists()) {
+            return 'Realisasi SPPD sudah diverifikasi sehingga extend tidak bisa dibatalkan lagi.';
         }
 
         return null;
@@ -2822,6 +3220,10 @@ class PengajuanController extends Controller
                 return response()->json(['success' => false, 'message' => 'Pengajuan Hotel 30% ini sudah dijawab pelaksana sehingga tidak bisa diubah.'], 422);
             }
             $sudahAda->simpanRentang($daftarRentang);
+            // isi klaim berubah: approval rill pelaksana dan realisasi diulang dari awal
+            if ($sppdUbah = Sppd::find((int) $tujuanHotel->id_sppd)) {
+                $this->susunUlangRantaiRealisasi($sppdUbah);
+            }
 
             return new PostResource(true, 'Pengajuan Hotel 30% sebelumnya berhasil diubah.', []);
         }
@@ -2842,6 +3244,9 @@ class PengajuanController extends Controller
 
         if ($tp->save()) {
             $tp->simpanRentang($daftarRentang);
+            if ($sppdBaru = Sppd::find((int) $tujuanHotel->id_sppd)) {
+                $this->susunUlangRantaiRealisasi($sppdBaru);
+            }
             if ($tamu) {
                 [, $pesan] = app(Hotel30TamuController::class)->buatDanKirim((int) $request->id_tujuan, $request->input('email'));
 
