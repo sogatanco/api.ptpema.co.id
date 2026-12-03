@@ -104,6 +104,18 @@ class AiPengaturan
         return in_array($e, self::EFFORT, true) ? $e : '';
     }
 
+    /** batas jumlah pesan per karyawan per hari (0 = tanpa batas) */
+    public static function batasPesan(): int
+    {
+        return max(0, (int) (self::ambil('batas_pesan_harian') ?? config('services.anthropic.batas_pesan_harian')));
+    }
+
+    /** batas total token (masuk + keluar) per karyawan per hari (0 = tanpa batas) */
+    public static function batasToken(): int
+    {
+        return max(0, (int) (self::ambil('batas_token_harian') ?? config('services.anthropic.batas_token_harian')));
+    }
+
     /** empat karakter terakhir kunci untuk tampilan (kunci utuh tidak pernah dikirim ke klien) */
     public static function petaKunci(): ?string
     {

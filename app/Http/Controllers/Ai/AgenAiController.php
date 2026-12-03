@@ -70,6 +70,20 @@ TXT;
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
         }
 
+        // batas pemakaian harian per karyawan (direset pukul 00.00)
+        $employeId = (string) \App\Models\Employe::employeId();
+        $kuota = AiRiwayat::kuota($employeId);
+        if ($kuota['habis']) {
+            $menit = $kuota['reset_dalam_menit'];
+            $lama = $menit >= 60 ? floor($menit / 60) . ' jam ' . ($menit % 60) . ' menit' : $menit . ' menit';
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Batas pemakaian harian Alischa sudah tercapai (' . ($kuota['sebab'] === 'pesan' ? 'jumlah pesan' : 'penggunaan token') . '). Dapat dipakai lagi pukul 00.00, sekitar ' . $lama . ' lagi.',
+                'kuota' => $kuota,
+            ], 429);
+        }
+
         $model = AiPengaturan::model();
         $maxTokens = max(1024, (int) config('services.anthropic.max_tokens'));
         $effort = AiPengaturan::effort();
@@ -78,7 +92,7 @@ TXT;
         // riwayat: pesan pengguna terbaru dicatat sebelum jawaban dibuat (hanya teks dan nama / jenis / ukuran lampiran, isi lampiran tidak disimpan)
         $idPercakapan = $this->catatPesanPengguna($request, (int) $idPengguna);
 
-        return new StreamedResponse(function () use ($kunci, $pesan, $model, $maxTokens, $effort, $idPengguna, $idPercakapan) {
+        return new StreamedResponse(function () use ($kunci, $pesan, $model, $maxTokens, $effort, $idPengguna, $idPercakapan, $employeId) {
             @set_time_limit(0);
             while (ob_get_level() > 0) {
                 @ob_end_flush();
@@ -145,6 +159,12 @@ TXT;
                     Log::warning('Agen AI: riwayat jawaban gagal dicatat', ['error' => $e->getMessage()]);
                 }
                 $status['percakapan_id'] = $idPercakapan;
+            }
+            // sisa kuota terbaru untuk ditampilkan di panel
+            try {
+                $status['kuota'] = AiRiwayat::kuota($employeId);
+            } catch (\Throwable $e) {
+                Log::warning('Agen AI: kuota gagal dihitung', ['error' => $e->getMessage()]);
             }
             $kirim(self::PENANDA . json_encode($status, JSON_UNESCAPED_UNICODE));
         }, 200, [

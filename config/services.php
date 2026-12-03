@@ -37,6 +37,9 @@ return [
         'model' => env('ANTHROPIC_MODEL', 'claude-opus-5-5'),
         'effort' => env('ANTHROPIC_EFFORT'), // low | medium | high | xhigh | max; kosong = bawaan model
         'max_tokens' => (int) env('ANTHROPIC_MAX_TOKENS', 16000),
+        // batas pemakaian harian per karyawan (direset setiap pukul 00.00); 0 = tanpa batas. Nilai di Setting (database) mengalahkan nilai ini
+        'batas_pesan_harian' => (int) env('AI_BATAS_PESAN_HARIAN', 40),
+        'batas_token_harian' => (int) env('AI_BATAS_TOKEN_HARIAN', 500000),
         'ca_bundle' => env('ANTHROPIC_CA_BUNDLE'), // jalur cacert.pem bila PHP server tidak punya sertifikat CA; kosong = otomatis
     ],
 

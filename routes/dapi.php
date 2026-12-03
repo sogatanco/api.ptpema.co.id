@@ -37,6 +37,7 @@ Route::controller(\App\Http\Controllers\Ai\AgenAiPengaturanController::class)->g
 });
 // riwayat percakapan Agen AI milik sendiri (semua karyawan)
 Route::controller(\App\Http\Controllers\Ai\AgenAiRiwayatSayaController::class)->group(function () {
+     Route::get('ai/kuota', 'kuota')->middleware('role:Employee');
      Route::get('ai/riwayat-saya', 'daftar')->middleware('role:Employee');
      Route::get('ai/riwayat-saya/{id}', 'tampil')->whereNumber('id')->middleware('role:Employee');
 });

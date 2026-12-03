@@ -12,6 +12,12 @@ use Illuminate\Support\Facades\DB;
  */
 class AgenAiRiwayatSayaController extends Controller
 {
+    /** kuota dan pemakaian Alischa saya hari ini (direset pukul 00.00) */
+    public function kuota()
+    {
+        return response()->json(['success' => true, 'data' => AiRiwayat::kuota((string) \App\Models\Employe::employeId())]);
+    }
+
     /** daftar percakapan saya, terbaru di atas */
     public function daftar()
     {
