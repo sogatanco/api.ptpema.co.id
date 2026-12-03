@@ -31,7 +31,7 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
-    // Agen AI (Sleding, Claude): kunci utama diisi superuser lewat Setting (database); nilai di sini hanya cadangan / bawaan
+    // Agen AI (Alischa, Claude): kunci utama diisi superuser lewat Setting (database); nilai di sini hanya cadangan / bawaan
     'anthropic' => [
         'key' => env('ANTHROPIC_API_KEY'),
         'model' => env('ANTHROPIC_MODEL', 'claude-opus-5-5'),

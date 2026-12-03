@@ -1,4 +1,4 @@
--- Riwayat dan pemakaian Agen AI (Sleding) per karyawan, 2026-12-02: superuser dapat melihat percakapan dan jumlah token tiap karyawan di Setting.
+-- Riwayat dan pemakaian Agen AI (Alischa) per karyawan, 2026-12-02: superuser dapat melihat percakapan dan jumlah token tiap karyawan di Setting.
 -- ai_percakapan : satu baris per percakapan (milik satu akun). ai_pesan : satu baris per pesan (pengguna atau asisten) beserta token untuk jawaban.
 -- Yang disimpan: teks pesan dan jawaban, nama / jenis / ukuran lampiran (isi lampiran TIDAK disimpan), model, token, status. Karyawan diberi tahu di panel bahwa percakapan dicatat.
 -- Jalankan:  mysql -u <user> -p < ai_riwayat.sql      Rollback: ai_riwayat_rollback.sql (menghapus seluruh riwayat)

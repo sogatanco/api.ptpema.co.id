@@ -3223,6 +3223,7 @@ class PengajuanController extends Controller
             // isi klaim berubah: approval rill pelaksana dan realisasi diulang dari awal
             if ($sppdUbah = Sppd::find((int) $tujuanHotel->id_sppd)) {
                 $this->susunUlangRantaiRealisasi($sppdUbah);
+                Peristiwa::sppdHotel30Diajukan($sppdUbah, true, Employe::employeId());
             }
 
             return new PostResource(true, 'Pengajuan Hotel 30% sebelumnya berhasil diubah.', []);
@@ -3246,6 +3247,7 @@ class PengajuanController extends Controller
             $tp->simpanRentang($daftarRentang);
             if ($sppdBaru = Sppd::find((int) $tujuanHotel->id_sppd)) {
                 $this->susunUlangRantaiRealisasi($sppdBaru);
+                Peristiwa::sppdHotel30Diajukan($sppdBaru, false, Employe::employeId());
             }
             if ($tamu) {
                 [, $pesan] = app(Hotel30TamuController::class)->buatDanKirim((int) $request->id_tujuan, $request->input('email'));

@@ -27,6 +27,11 @@ use Illuminate\Support\Facades\Log;
  */
 class Peristiwa
 {
+    /** tipe langkah approval SPPD: rantai laporan realisasi, tanda tangan pernyataan rill digital, dan klaim Hotel 30% (pelaksana lalu penyetuju) */
+    private const TIPE_LAPORAN = ['check_document', 'verif_document', 'verif_realisasi'];
+    private const TIPE_RILL = ['rill_admin', 'rill_pelaksana'];
+    private const TIPE_HOTEL = ['pemohon', 'approval_hotel'];
+
     public static function daftar(): void
     {
         // ADM: surat keluar
@@ -44,7 +49,8 @@ class Peristiwa
         Sppd::created(fn ($s) => self::aman(fn () => self::sppdDiajukan($s)));
         Sppd::updated(fn ($s) => self::aman(fn () => self::sppdDiajukan($s, true)));
         Realisasi::created(fn ($r) => self::aman(fn () => self::realisasiDiajukan($r, true)));
-        Realisasi::updated(fn ($r) => self::aman(fn () => self::realisasiDiajukan($r, false)));
+        // hanya bila berkas laporan berganti (pengiriman ulang); pembaruan lain (mis. proses keuangan) tidak meminta review lagi
+        Realisasi::updated(fn ($r) => $r->wasChanged('doc_file') ? self::aman(fn () => self::realisasiDiajukan($r, false)) : null);
         Ekstend::created(fn ($e) => self::aman(fn () => self::ekstendDiajukan($e)));
         // Mobil operasional
         Permintaan::created(fn ($p) => self::aman(fn () => self::mobilBaru($p)));
@@ -163,15 +169,21 @@ class Peristiwa
         if (!$sppd) {
             return;
         }
-        $laporan = in_array($v->type, ['check_document', 'verif_document', 'verif_realisasi'], true);
+        $laporan = in_array($v->type, self::TIPE_LAPORAN, true);
+        $rill = in_array($v->type, self::TIPE_RILL, true);
+        $hotel = in_array($v->type, self::TIPE_HOTEL, true);
         $ekstendLangkah = self::tipeEkstend((string) $v->type);
         $noEks = $ekstendLangkah && preg_match('/^extend-(\d+)$/', (string) $v->type, $mm) ? (int) $mm[1] : null;
-        $objek = $laporan ? 'laporan realisasi SPPD' : ($ekstendLangkah ? 'penambahan hari (' . ($noEks ? 'extend ' . $noEks : 'extend') . ') SPPD' : 'SPPD');
+        $objek = $laporan ? 'laporan realisasi SPPD'
+            : ($rill ? 'pernyataan rill (daftar rincian pengeluaran riil) SPPD'
+            : ($hotel ? 'klaim Hotel 30% SPPD'
+            : ($ekstendLangkah ? 'penambahan hari (' . ($noEks ? 'extend ' . $noEks : 'extend') . ') SPPD' : 'SPPD')));
+        $awalan = $laporan ? 'sppd.laporan_' : ($rill ? 'sppd.rill_' : ($hotel ? 'sppd.hotel30_' : ($ekstendLangkah ? 'sppd.extend_' : 'sppd.')));
         $pesan = [
             'modul' => 'sppd',
-            'event' => ($laporan ? 'sppd.laporan_' : ($ekstendLangkah ? 'sppd.extend_' : 'sppd.')) . ($setuju ? 'disetujui' : 'ditolak'),
+            'event' => $awalan . ($setuju ? 'disetujui' : 'ditolak'),
             'judul' => ucfirst($objek) . ($setuju ? ' disetujui' : ' ditolak'),
-            'isi' => "{$pelaku} " . ($setuju ? 'menyetujui' : 'menolak') . " {$objek} a.n. {$sppd->nama} (nomor {$sppd->nomor_sppd}).{$catatan}" . (!$setuju && $laporan ? ($catatan !== '' && !str_ends_with(rtrim($catatan), '.') ? '.' : '') . ' Mohon diperbaiki, lalu kirim ulang realisasi.' : ''),
+            'isi' => "{$pelaku} " . ($setuju ? 'menyetujui' : 'menolak') . " {$objek} a.n. {$sppd->nama} (nomor {$sppd->nomor_sppd}).{$catatan}" . (!$setuju && ($laporan || $rill) ? ($catatan !== '' && !str_ends_with(rtrim($catatan), '.') ? '.' : '') . ' Mohon diperbaiki, lalu kirim ulang realisasi.' : ''),
             'ref' => $v->id_doc,
         ];
         // pengaju melihatnya di tab pengajuan (#1), pemilik SPPD di tab SPPD saya (#2)
@@ -195,9 +207,19 @@ class Peristiwa
                 ]);
             }
             // extend: langkah berikutnya hanya dari extend yang sama (tiap extend punya approval sendiri)
-            $berikut = VerifStep::where('id_doc', $v->id_doc)->where('step', '>', $v->step)->when($ekstendLangkah, fn ($q) => $q->where('type', $v->type))->orderBy('step')->value('id_employe');
-            if ($berikut) {
-                self::reviewSppd($sppd, $berikut, $sppd->submitted_by, $laporan ? 'laporan realisasi SPPD' : ($ekstendLangkah ? $objek : 'dokumen SPPD'));
+            // tiap rangkaian (extend, Hotel 30%, rill + realisasi, persetujuan SPPD) hanya meneruskan ke langkah dari rangkaian yang sama
+            $q = VerifStep::where('id_doc', $v->id_doc)->where('step', '>', $v->step);
+            if ($ekstendLangkah) {
+                $q->where('type', $v->type);
+            } elseif ($hotel) {
+                $q->whereIn('type', self::TIPE_HOTEL);
+            } elseif ($laporan || $rill) {
+                $q->whereIn('type', [...self::TIPE_LAPORAN, 'rill_pelaksana']);
+            } else {
+                $q->whereNotIn('type', [...self::TIPE_LAPORAN, ...self::TIPE_RILL, ...self::TIPE_HOTEL])->where('type', 'not like', 'extend%');
+            }
+            if ($berikut = $q->orderBy('step')->first()) {
+                self::mintaLangkah($sppd, $berikut, $sppd->submitted_by, ($laporan || $rill) ? 'laporan realisasi SPPD' : (($hotel || $ekstendLangkah) ? $objek : 'dokumen SPPD'));
             }
             // langkah 'sign' = tanda tangan akhir: SPPD resmi disetujui (current_status 'signed') dan masuk tab PERLU DIPROSES divisi umum
             if (!$laporan && $v->type === 'sign') {
@@ -453,6 +475,50 @@ class Peristiwa
         ]);
     }
 
+    /** minta tindakan pada satu langkah: tanda tangan pernyataan rill (pelaksana), konfirmasi Hotel 30% (pelaksana), atau review biasa */
+    private static function mintaLangkah(Sppd $s, VerifStep $langkah, ?string $actor, string $objek, bool $diubah = false): void
+    {
+        $penerima = (string) $langkah->id_employe;
+        if ($langkah->type === 'rill_pelaksana') {
+            Hub::kirim($penerima, $actor, [
+                'modul' => 'sppd',
+                'event' => 'sppd.rill_ttd',
+                'judul' => 'Mohon tanda tangani pernyataan rill SPPD ' . $s->nomor_sppd,
+                'isi' => 'Daftar rincian pengeluaran riil SPPD ' . self::ringkasSppd($s) . ' sudah dibuat oleh ' . self::nama($actor) . '. Mohon tanda tangani sebagai pelaksana agar laporan realisasi dapat diproses.',
+                'url' => self::urlSppd((string) $s->nomor_dokumen, 2),
+                'ref' => $s->nomor_dokumen,
+                'data' => ['nomor_sppd' => $s->nomor_sppd],
+            ]);
+
+            return;
+        }
+        if ($langkah->type === 'pemohon') {
+            Hub::kirim($penerima, $actor, [
+                'modul' => 'sppd',
+                'event' => 'sppd.hotel30_diajukan',
+                'judul' => ($diubah ? 'Klaim Hotel 30% diubah, mohon konfirmasi ulang ' : 'Mohon konfirmasi klaim Hotel 30% ') . $s->nomor_sppd,
+                'isi' => 'Klaim Hotel 30% (pengganti hotel riil) untuk SPPD ' . self::ringkasSppd($s) . ($diubah ? ' diubah' : ' diajukan') . ' oleh ' . self::nama($actor) . '. Mohon konfirmasi bahwa Anda tidak menginap di hotel.',
+                'url' => self::urlSppd((string) $s->nomor_dokumen, 2),
+                'ref' => $s->nomor_dokumen,
+                'data' => ['nomor_sppd' => $s->nomor_sppd],
+            ]);
+
+            return;
+        }
+        self::reviewSppd($s, $penerima, $actor, $objek);
+    }
+
+    /** klaim Hotel 30% diajukan atau diubah: langkah pertama yang menunggu (pelaksana, lalu penyetuju) diminta bertindak */
+    public static function sppdHotel30Diajukan(Sppd $s, bool $diubah, ?string $actor): void
+    {
+        self::aman(function () use ($s, $diubah, $actor) {
+            $langkah = VerifStep::where('id_doc', $s->nomor_dokumen)->whereIn('type', self::TIPE_HOTEL)->whereNull('status')->orderBy('step')->first();
+            if ($langkah) {
+                self::mintaLangkah($s, $langkah, $actor, 'klaim Hotel 30% SPPD', $diubah);
+            }
+        });
+    }
+
     /**
      * Extend (tambah hari / tujuan baru) selesai disetujui: bila perlu tiket masuk proses divisi umum, bila tidak langsung ke divisi keuangan (uang muka).
      * @param \Illuminate\Support\Collection $daftar kumpulan model Ekstend yang baru disetujui
@@ -562,10 +628,12 @@ class Peristiwa
         if (!$sppd) {
             return;
         }
-        $reviewer = $baru
-            ? DB::table('divisions')->where('organization_id', 20)->value('PUK')
-            : Structure::where('position_id', 43)->value('employe_id');
-        self::reviewSppd($sppd, $reviewer, $r->submitted_by, 'laporan realisasi SPPD');
+        // penerima = langkah pertama yang menunggu pada rantai (tanda tangan rill pelaksana lebih dulu bila rill digital, lalu cek dokumen dst.),
+        // sesuai alur di Setting; bukan lagi orang yang ditetapkan tetap di kode
+        $langkah = VerifStep::where('id_doc', $sppd->nomor_dokumen)->whereIn('type', [...self::TIPE_LAPORAN, 'rill_pelaksana'])->whereNull('status')->orderBy('step')->first();
+        if ($langkah) {
+            self::mintaLangkah($sppd, $langkah, $r->submitted_by, 'laporan realisasi SPPD');
+        }
         Hub::kirim($sppd->employe_id, $r->submitted_by, [
             'modul' => 'sppd',
             'event' => 'sppd.laporan_diajukan',
