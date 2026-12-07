@@ -33,6 +33,11 @@ class StaticDataController extends Controller
         return new PostResource(true, 'data categori', $data);
     }
 
+    /** negara tujuan SPPD luar negeri beserta benua dan tarif uang harian USD (pilihan di form pengajuan) */
+    public function getNegara(){
+        return new PostResource(true, 'data negara', \App\Services\Sppd\LuarNegeri::daftarPerBenua());
+    }
+
     public function getJenis(){
         $data=JenisSppd::all();
         return new PostResource(true, 'data jenis', $data);

@@ -48,8 +48,79 @@ use PhpParser\Node\Expr\Cast\Object_;
 class PengajuanController extends Controller
 {
 
+    /**
+     * Kurs transaksi BI (USD) untuk tanggal cetak voucher uang muka luar negeri (?tanggal=Y-m-d, bawaan hari ini):
+     * kurs tengah = (kurs jual + kurs beli) / 2. Pertama kali bisa lambat karena halaman BI lambat; sesudahnya dari tabel kurs_bi_sppds.
+     */
+    public function kursBi(Request $request)
+    {
+        $request->validate(['tanggal' => 'nullable|date']);
+        try {
+            // refresh=1: ambil ulang dari BI (tombol refresh kurs di lembar proses Keuangan)
+            return new PostResource(true, 'kurs BI', \App\Services\Sppd\KursBi::untukTanggal((string) ($request->tanggal ?: date('Y-m-d')), $request->boolean('refresh')));
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 502);
+        }
+    }
+
+    /**
+     * Keuangan mengunduh voucher SPPD luar negeri: kurs BI tanggal voucher dicatat pada SPPD itu, supaya Pengajuan Biaya, R Biaya, dan
+     * lembar proses memakai kurs yang sama dengan voucher.
+     */
+    public function catatKursVoucher(Request $request, $id)
+    {
+        $request->validate(['tanggal' => 'required|date']);
+        try {
+            $kurs = \App\Services\Sppd\KursBi::untukTanggal((string) $request->tanggal);
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 502);
+        }
+        \App\Services\Sppd\KursBi::simpanUntukSppd((int) $id, ['tanggal' => date('Y-m-d', strtotime($request->tanggal))] + $kurs, (string) Employe::employeId());
+
+        return new PostResource(true, 'kurs voucher dicatat', $kurs);
+    }
+
+    /** tujuan kategori Luar Negeri wajib memilih negara (tarif uang harian USD per negara); pesan galat atau null bila sah */
+    private function galatNegara(?array $tujuans): ?string
+    {
+        if (!\App\Services\Sppd\LuarNegeri::tersedia()) {
+            return null;
+        }
+        foreach ((array) $tujuans as $i => $t) {
+            if (!$this->kategoriLuarNegeri($t['kategori_sppd'] ?? null)) {
+                continue;
+            }
+            $id = (int) ($t['id_negara'] ?? 0);
+            if (!$id || !DB::connection('mysql4')->table('negara_sppds')->where('id', $id)->exists()) {
+                return 'Pilih negara tujuan untuk perjalanan dinas luar negeri (tujuan ke-' . ($i + 1) . ').';
+            }
+        }
+
+        return null;
+    }
+
+    private function kategoriLuarNegeri($idKategori): bool
+    {
+        return $idKategori !== null && $idKategori !== ''
+            && DB::connection('mysql4')->table('categori_sppds')->where('id', (int) $idKategori)->value('categori_sppd') === 'Luar Negeri';
+    }
+
+    /** id_negara untuk disimpan ke tujuan_sppds: hanya tujuan kategori Luar Negeri; kosong bila kolomnya belum ada */
+    private function kolomNegara(array $tujuan): array
+    {
+        if (!\App\Services\Sppd\LuarNegeri::tersedia()) {
+            return [];
+        }
+        $id = (int) ($tujuan['id_negara'] ?? 0);
+
+        return ['id_negara' => $id && $this->kategoriLuarNegeri($tujuan['kategori_sppd'] ?? null) ? $id : null];
+    }
+
     public function store(Request $request)
     {
+        if ($galat = $this->galatNegara($request->tujuan_sppd)) {
+            return response()->json(['message' => $galat], 422);
+        }
         $sppd = new Sppd();
         $sppd->nomor_sppd = sprintf("%02d", ((PenomoranSppd::find($request->nomor)->last_number) + 1))  . '/PEMA/ST-' . PenomoranSppd::find($request->nomor)->kode . '/' . $this->getRomawi(date('m')) . '/' . date('Y');
         $sppd->nomor_dokumen = unique_random('documents', 'doc_id', 40);
@@ -98,6 +169,7 @@ class PengajuanController extends Controller
                     ...$this->kolomPerluTiket($tujuans[$i]),
                     ...$this->kolomHotelTransport($tujuans[$i]),
                     ...$this->kolomRkapLainnya($tujuans[$i]),
+                    ...$this->kolomNegara($tujuans[$i]),
 
                 ]);
             }
@@ -642,6 +714,11 @@ class PengajuanController extends Controller
             if ($t->rkap_lainnya !== null && $t->rkap_lainnya !== '') {
                 $t->renbis = $t->rkap_lainnya;
             }
+            // negara tujuan luar negeri (dipilih admin di form pengajuan)
+            $negara = \App\Services\Sppd\LuarNegeri::negaraTujuan($t);
+            $t->id_negara = $negara->id ?? null;
+            $t->negara = $negara->negara ?? null;
+            $t->benua = $negara->benua ?? null;
             $t->hotel_oleh = $pilihanTujuan[$t->id]->hotel_oleh ?? 'sendiri';
             $t->transport_lokal = $pilihanTujuan[$t->id]->transport_lokal ?? 'mandiri';
             if ($withFile && $t->file_undangan !== '-') {
@@ -672,6 +749,10 @@ class PengajuanController extends Controller
             $t->uang_muka = $rincian['total'];
             // perkiraan biaya per tujuan: komponen yang kosong (tarif master belum ada) dihitung 0, bukan membuat seluruh total NULL/0
             $t->total_biaya = round((float) $t->fix_um + ($t->transport_lokal === 'kantor' ? 0 : (float) $t->fix_tl) + (float) $t->fix_us + (float) $t->fix_tiket + ($t->hotel_oleh === 'tidak' ? 0 : (float) $t->fix_hotel) + (float) $t->bbm, 2);
+            // luar negeri: perkiraan biaya = uang muka rupiah (0 sampai Keuangan menentukan kurs di voucher; dolarnya tampil di dokumen)
+            if ($negara) {
+                $t->total_biaya = (float) $rincian['total'];
+            }
             $t->termin = array_map(fn ($x) => (object) $x, $rincian['termin']);
         }
         if ($data) {
@@ -833,6 +914,9 @@ class PengajuanController extends Controller
             return $tolak;
         }
 
+        if ($galat = $this->galatNegara($request->tujuan_sppd)) {
+            return response()->json(['message' => $galat], 422);
+        }
         $sppd->nama = $request->name;
         $sppd->jabatan = $request->jabatann;
         $sppd->golongan_rate = $request->rate;
@@ -874,6 +958,7 @@ class PengajuanController extends Controller
                     ...$this->kolomPerluTiket($tujuans[$i]),
                     ...$this->kolomHotelTransport($tujuans[$i]),
                     ...$this->kolomRkapLainnya($tujuans[$i]),
+                    ...$this->kolomNegara($tujuans[$i]),
                 ]);
             }
             // isi SPPD berubah: PDF bertanda tangan yang tersimpan sebelumnya sudah tidak berlaku
@@ -1504,8 +1589,13 @@ class PengajuanController extends Controller
         }
 
         if ($request->file != '') {
-            $file = base64_decode(str_replace('data:application/pdf;base64,', '', $request->file));
-            $fileName = 'proses/' .  $request->id_sppd . '/proses-' . $request->who . '.pdf';
+            // bukti bayar boleh PDF, JPG, atau PNG (isi diperiksa; tanpa batas ukuran baru agar PDF besar yang dulu diterima tetap lolos)
+            try {
+                [$ext, $file] = $this->bacaBukti((string) $request->file, null);
+            } catch (\RuntimeException $e) {
+                return response()->json(['message' => str_replace('Bukti transfer', 'Bukti bayar', $e->getMessage())], 422);
+            }
+            $fileName = 'proses/' .  $request->id_sppd . '/proses-' . $request->who . '.' . $ext;
             if (Storage::disk('public_sppd')->put($fileName, $file)) {
                 $proses->file = $fileName;
             }
@@ -2044,7 +2134,7 @@ class PengajuanController extends Controller
     }
 
     /** @return array{0:string,1:string} [ekstensi, isi biner] dari data URL pdf/jpg/png; melempar RuntimeException bila tidak sah */
-    private function bacaBukti(string $dataUrl): array
+    private function bacaBukti(string $dataUrl, ?int $maksByte = 5 * 1024 * 1024): array
     {
         if (!preg_match('#^data:(application/pdf|image/jpeg|image/png);base64,#', $dataUrl, $m)) {
             throw new \RuntimeException('Bukti transfer harus berupa file PDF, JPG, atau PNG');
@@ -2053,7 +2143,7 @@ class PengajuanController extends Controller
         if ($isi === false || $isi === '') {
             throw new \RuntimeException('File bukti transfer tidak valid');
         }
-        if (strlen($isi) > 5 * 1024 * 1024) {
+        if ($maksByte !== null && strlen($isi) > $maksByte) {
             throw new \RuntimeException('Ukuran bukti transfer maksimal 5 MB');
         }
         $ok = ['application/pdf' => [str_starts_with($isi, '%PDF-'), 'pdf'], 'image/jpeg' => [str_starts_with($isi, "\xFF\xD8\xFF"), 'jpg'], 'image/png' => [str_starts_with($isi, "\x89PNG"), 'png']][$m[1]];
@@ -2608,6 +2698,8 @@ class PengajuanController extends Controller
             'manajer_keuangan' => $pemegang(['Manajer Keuangan']),
             'dir_keuangan' => $pemegang(['Direktur Umum dan Keuangan'], 6),
             'dir_utama' => $pemegang(['Direktur Utama']),
+            // tanggal voucher terakhir yang diset Keuangan (SPPD luar negeri): jadi tanggal bawaan dialog voucher berikutnya
+            'kurs_voucher' => \App\Services\Sppd\KursBi::untukSppd((int) $id),
         ]);
     }
 

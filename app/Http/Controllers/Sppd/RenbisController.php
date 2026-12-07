@@ -56,18 +56,20 @@ class RenbisController extends Controller
      * pengajuan  = perkiraan biaya (hitungan_biaya) SPPD yang sudah approve (ditandatangani), tidak void, dan belum punya realisasi;
      *              SPPD yang sudah punya realisasi dihitung lewat realisasinya saja supaya tidak terhitung dua kali.
      */
-    private function pemakaian(array $ids): array
+    private function pemakaian(array $ids, ?int $kecualiSppd = null): array
     {
         if (!$ids) {
             return [collect(), collect()];
         }
         $db = DB::connection('mysql4');
-        $realisasi = $db->table('realisasi_biaya')->whereIn('id_rkap', $ids)->selectRaw('id_rkap, sum(jumlah_rill) as jumlah')->groupBy('id_rkap')->pluck('jumlah', 'id_rkap');
+        // $kecualiSppd: SPPD yang sedang diperiksa tidak ikut dihitung (ditampilkan terpisah sebagai bagian "SPPD ini")
+        $realisasi = $db->table('realisasi_biaya')->whereIn('id_rkap', $ids)->when($kecualiSppd, fn ($q) => $q->where('id_sppd', '!=', $kecualiSppd))
+            ->selectRaw('id_rkap, sum(jumlah_rill) as jumlah')->groupBy('id_rkap')->pluck('jumlah', 'id_rkap');
 
         $sudahRealisasi = $db->table('realisasi_biaya')->distinct()->pluck('id_sppd')->map(fn ($v) => (int) $v)->all();
         $void = SppdVoid::ids();
         $disetujui = ListSppdRingan::where('current_status', 'signed')->pluck('id')->map(fn ($v) => (int) $v)
-            ->reject(fn ($v) => in_array($v, $sudahRealisasi, true) || in_array($v, $void, true))->values()->all();
+            ->reject(fn ($v) => in_array($v, $sudahRealisasi, true) || in_array($v, $void, true) || $v === $kecualiSppd)->values()->all();
 
         $pengajuan = collect();
         if ($disetujui) {
@@ -78,6 +80,43 @@ class RenbisController extends Controller
         }
 
         return [$realisasi, $pengajuan];
+    }
+
+    /**
+     * Penggunaan anggaran (RKAP) renbis yang dipilih SPPD ini, untuk layar approval: per renbis, terpakai oleh SPPD lain
+     * (realisasi + perkiraan SPPD yang sudah approve), bagian SPPD ini, dan persentasenya terhadap RKAP.
+     * Bagian SPPD ini = realisasinya bila sudah ada, selain itu perkiraan biayanya.
+     */
+    public function pemakaianSppd($id)
+    {
+        $db = DB::connection('mysql4');
+        $idSppd = (int) $id;
+        $ids = TujuanSppd::where('id_sppd', $idSppd)->whereNotNull('rkap')->pluck('rkap')->map(fn ($v) => (int) $v)->unique()->values()->all();
+        if (!$ids) {
+            return new PostResource(true, 'pemakaian renbis', []);
+        }
+        [$realisasi, $pengajuan] = $this->pemakaian($ids, $idSppd);
+
+        $adaRealisasi = $db->table('realisasi_biaya')->where('id_sppd', $idSppd)->exists();
+        $ini = $adaRealisasi
+            ? $db->table('realisasi_biaya')->where('id_sppd', $idSppd)->whereIn('id_rkap', $ids)->selectRaw('id_rkap, sum(jumlah_rill) as jumlah')->groupBy('id_rkap')->pluck('jumlah', 'id_rkap')
+            : $db->table('hitungan_biaya as h')->join('tujuan_sppds as t', 't.id', '=', 'h.id')->where('h.id_sppd', $idSppd)->whereIn('t.rkap', $ids)
+                ->selectRaw('t.rkap as rkap, sum(h.total_biaya) as jumlah')->groupBy('t.rkap')->pluck('jumlah', 'rkap');
+
+        $data = Renbis::whereIn('id', $ids)->orderBy('renbis')->get()->map(function ($r) use ($realisasi, $pengajuan, $ini) {
+            $rkap = (float) $r->rkap;
+            $lain = (float) ($realisasi[$r->id] ?? 0) + (float) ($pengajuan[$r->id] ?? 0);
+            $bagianIni = (float) ($ini[$r->id] ?? 0);
+            $persen = fn ($nilai) => $rkap > 0 ? round($nilai / $rkap * 100, 1) : null;
+
+            return [
+                'id' => $r->id, 'renbis' => $r->renbis, 'tahun' => (int) $r->tahun >= 2000 ? (int) $r->tahun : null, 'rkap' => $rkap,
+                'terpakai' => $lain, 'persen_terpakai' => $persen($lain),
+                'sppd_ini' => $bagianIni, 'setelah' => $lain + $bagianIni, 'persen_setelah' => $persen($lain + $bagianIni),
+            ];
+        })->values();
+
+        return new PostResource(true, 'pemakaian renbis', $data);
     }
 
     // dipakai frontend untuk menampilkan atau menyembunyikan menu

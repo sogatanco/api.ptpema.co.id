@@ -80,6 +80,22 @@ class UangMuka
      */
     public static function rincian($t, float $tiket = 0): array
     {
+        // tujuan luar negeri (negara dipilih admin): uang harian USD + hotel rate luar provinsi, 100% sekaligus tanpa termin (LuarNegeri)
+        if ($negara = LuarNegeri::negaraTujuan($t)) {
+            return LuarNegeri::rincian($t, $negara, $tiket);
+        }
+
+        return self::hitung($t, $tiket);
+    }
+
+    /**
+     * Perhitungan uang muka dalam rupiah per komponen (uang makan, saku, transport lokal, hotel, BBM) dan termin.
+     * $satuTermin: seluruhnya dibayar sekali tanpa memandang pengaturan termin ketetapan (dipakai LuarNegeri untuk bagian hotel).
+     *
+     * @param object $t baris view hitungan_biaya (satu tujuan)
+     */
+    public static function hitung($t, float $tiket = 0, bool $satuTermin = false): array
+    {
         $p = self::PERSEN;
         $pilihan = self::pilihan($t);
         if ($pilihan['hotel_admin']) {
@@ -116,7 +132,7 @@ class UangMuka
         $hotelAdminTerpisah = $pilihan['hotel_admin'] && !$pilihan['hotel_tidak'];
 
         $tgl = fn (int $tambahHari) => date('Y-m-d', strtotime($t->waktu_berangkat . ' + ' . $tambahHari . ' days'));
-        $terminAktif = self::terminAktif($t);
+        $terminAktif = $satuTermin ? false : self::terminAktif($t);
         // tanpa termin: seluruh uang muka dibayar sekali (satu pembayaran, tetap dicatat sebagai pembayaran ke-1)
         $hr = $terminAktif ? self::HARI_TERMIN : PHP_INT_MAX;
         if ($hari <= $hr) {

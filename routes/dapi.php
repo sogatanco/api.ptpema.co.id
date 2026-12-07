@@ -112,6 +112,7 @@ Route::controller(ATenderController::class)->group(function(){
 
 Route::controller(StaticDataController::class)->group(function(){
      Route::get('sppd/static/category', 'getCategori')->middleware("role:Employee");
+     Route::get('sppd/static/negara', 'getNegara')->middleware("role:Employee");
      Route::get('sppd/static/pihak', 'getPihak')->middleware("role:Employee");
      Route::get('sppd/static/jenis', 'getJenis')->middleware("role:Employee");
      Route::get('sppd/static/dasar', 'getDasar')->middleware("role:Employee");
@@ -138,6 +139,8 @@ Route::controller(PengajuanController::class)->group(function(){
      Route::post('sppd/pengajuan/umum/ubah', 'ubahUmum')->middleware("role:UmumSppd");
      Route::post('sppd/pengajuan/termin/bukti', 'uploadBuktiTermin')->middleware("role:KeuanganSppd");
      Route::get('sppd/pengajuan/{id}/dokumen-keuangan', 'dataDokumenKeuangan')->middleware("role:KeuanganSppd");
+     Route::get('sppd/kurs', 'kursBi')->middleware("role:KeuanganSppd");
+     Route::post('sppd/pengajuan/{id}/kurs-voucher', 'catatKursVoucher')->middleware("role:KeuanganSppd");
      Route::post('sppd/pengajuan/termin/aktual', 'terminDiAktual')->middleware("role:KeuanganSppd");
      Route::post('sppd/pengajuan/{id}/void', 'void')->middleware("role:Employee");
      Route::get('sppd/listsharing', 'getNomorSppd')->middleware("role:Employee");
@@ -176,6 +179,7 @@ Route::controller(StaticAdmController::class)->group(function(){
 
 Route::controller(\App\Http\Controllers\Sppd\RenbisController::class)->group(function(){
      Route::get('renbis/akses', 'akses')->middleware("role:Employee");
+     Route::get('sppd/pengajuan/{id}/renbis-pemakaian', 'pemakaianSppd')->middleware("role:Employee");
      Route::get('renbis', 'index')->middleware("role:Employee");
      Route::post('renbis', 'store')->middleware("role:Employee");
      Route::post('renbis/impor', 'impor')->middleware(["role:Employee", 'throttle:20,1']);
