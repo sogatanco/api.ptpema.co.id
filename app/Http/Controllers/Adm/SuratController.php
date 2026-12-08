@@ -188,6 +188,9 @@ class SuratController extends Controller
         $surat->submitted_current_position = (Structure::where('employe_id', $surat->submitted_by)->first('position_name')->position_name);
         $surat->sign_by = $request->ttdBy;
         $surat->bahasa = $request->bhs;
+        // bagian surat yang benar-benar berubah, untuk catatan log
+        $namaBagian = ['kepada' => 'kepada', 'perihal' => 'perihal', 'j_lampiran' => 'jumlah lampiran', 'jenis_lampiran' => 'jenis lampiran', 'file_lampiran' => 'berkas lampiran', 'isi_surat' => 'isi surat', 'tembusans' => 'tembusan', 'id_divisi' => 'divisi', 'sign_by' => 'penandatangan', 'bahasa' => 'bahasa'];
+        $berubah = array_values(array_intersect_key($namaBagian, $surat->getDirty()));
         // surat ttd basah: trigger update membuat ulang langkah paraf dan notifikasi review; notifikasinya dibatalkan lagi
         $basah = array_key_exists((int) $surat->id, SuratTtdBasah::peta());
         $batas = $basah ? SuratTtdBasahService::batasNotifikasi() : 0;
@@ -197,6 +200,14 @@ class SuratController extends Controller
             }
             // isi surat berubah: PDF bertanda tangan yang tersimpan sebelumnya sudah tidak berlaku
             SuratTteService::forgetStoredPdfs($surat->no_document);
+            // detail perubahan di log dokumen (selain catatan "Melakukan Perubahan Dokumen" dari trigger)
+            if ($berubah) {
+                try {
+                    SuratLogService::catat($surat->no_document, Employe::employeId(), 'Mengubah ' . implode(', ', $berubah) . ' surat');
+                } catch (\Throwable $e) {
+                    \Log::warning('Log perubahan surat gagal dicatat', ['error' => $e->getMessage()]);
+                }
+            }
 
             return new PostResource(true, 'Data Updated', []);
         }
