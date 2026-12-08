@@ -29,6 +29,8 @@ use App\Http\Controllers\Kontrak\ContractController;
 Route::controller(\App\Http\Controllers\Ai\AgenAiController::class)->group(function () {
      Route::post('ai/chat', 'chat')->middleware(['role:Employee', 'throttle:20,1']);
 });
+// perbaiki otomatis / cek typo di editor surat (kunci API Alischa)
+Route::post('ai/perbaiki-teks', [\App\Http\Controllers\Ai\PerbaikiTeksController::class, 'perbaiki'])->middleware(['role:Employee', 'throttle:20,1']);
 Route::controller(\App\Http\Controllers\Ai\AgenAiPengaturanController::class)->group(function () {
      Route::get('ai/pengaturan', 'tampil')->middleware('role:SuperAdmin');
      Route::put('ai/pengaturan', 'simpan')->middleware('role:SuperAdmin');
