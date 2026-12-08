@@ -19,6 +19,8 @@ class Kernel extends ConsoleKernel
         $schedule->command('meeting:ingatkan-konsumsi')->everyFiveMinutes()->withoutOverlapping();
         $schedule->command('sppd:ingatkan-void')->dailyAt('08:00')->withoutOverlapping();
         $schedule->command('sppd:ingatkan-termin')->dailyAt('08:00')->withoutOverlapping();
+        // hapus log aktivitas pengguna yang melewati masa simpan (bawaan 180 hari)
+        $schedule->command('aktivitas:bersihkan')->dailyAt('02:30')->withoutOverlapping();
     }
 
     /**

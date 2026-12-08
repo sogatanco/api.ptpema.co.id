@@ -110,6 +110,13 @@ Route::controller(ATenderController::class)->group(function(){
 
 // SPPD
 
+// log aktivitas pengguna: browser melaporkan buka menu dan unduhan; SuperAdmin melihat riwayatnya di Setting > Log Aktivitas
+Route::post('aktivitas/catat', [\App\Http\Controllers\AktivitasController::class, 'catat'])->middleware(['role:Employee', 'throttle:120,1']);
+Route::controller(\App\Http\Controllers\Pengaturan\LogAktivitasController::class)->group(function () {
+    Route::get('aktivitas/log', 'index')->middleware('role:SuperAdmin');
+    Route::get('aktivitas/pengguna', 'pengguna')->middleware('role:SuperAdmin');
+});
+
 Route::controller(StaticDataController::class)->group(function(){
      Route::get('sppd/static/category', 'getCategori')->middleware("role:Employee");
      Route::get('sppd/static/negara', 'getNegara')->middleware("role:Employee");

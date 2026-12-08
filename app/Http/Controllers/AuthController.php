@@ -94,6 +94,8 @@ class AuthController extends Controller
         $token = Auth::attempt(['email' => $request->email, 'password' => $request->password]);
 
         if(!$token){
+            // email yang dicoba ikut dicatat (password tidak pernah); bila email dikenal, dikaitkan ke akunnya
+            \App\Models\LogAktivitas::catat('login_gagal', $request, ['user_id' => User::where('email', $request->email)->value('id'), 'deskripsi' => 'Login gagal (email atau password salah): ' . mb_substr((string) $request->email, 0, 120)]);
             throw new HttpResponseException(response([
                 "status" => false,
                 "message" => "Email or password is invalid."
@@ -105,6 +107,7 @@ class AuthController extends Controller
                     ->where("user_id", $user->id)->first();
 
         if(!$userData || $userData->employe_active == 0){
+            \App\Models\LogAktivitas::catat('login_gagal', $request, ['user_id' => $user->id, 'deskripsi' => 'Login ditolak: akun nonaktif (' . mb_substr((string) $request->email, 0, 120) . ')']);
             Auth::logout();
             throw new HttpResponseException(response([
                 "status" => false,
@@ -120,6 +123,7 @@ class AuthController extends Controller
         // catat perangkat ini di daftar akses, lalu terbitkan ulang token yang membawa id sesinya
         $sesi = \App\Models\UserSession::mulai((int) $user->id, $request);
         $token = Auth::claims(['sid' => $sesi->id])->login($user);
+        \App\Models\LogAktivitas::catat('login', $request, ['user_id' => $user->id, 'sesi_id' => $sesi->id, 'deskripsi' => 'Login berhasil']);
 
         $user->employe_id = $userData->employe_id;
         $user->first_name = $userData->first_name;
@@ -201,6 +205,7 @@ class AuthController extends Controller
         \App\Services\SesiToken::terapkanTtl($request);
         $sesi = \App\Models\UserSession::mulai((int) $user->id, $request);
         $token = Auth::claims(['sid' => $sesi->id])->login($user);
+        \App\Models\LogAktivitas::catat('login', $request, ['user_id' => $user->id, 'sesi_id' => $sesi->id, 'deskripsi' => 'Login berhasil (SSO)']);
 
         $user->employe_id = $userData->employe_id ?? null;
         $user->first_name = $userData->first_name ?? null;
@@ -220,6 +225,7 @@ class AuthController extends Controller
 
     public function logout()
     {
+        \App\Models\LogAktivitas::catat('logout', request(), ['deskripsi' => 'Logout']);
         // sesi perangkat ini ditandai selesai di daftar akses
         try {
             $sid = (int) Auth::payload()->get('sid');
