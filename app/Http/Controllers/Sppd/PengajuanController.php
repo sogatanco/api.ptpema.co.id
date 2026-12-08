@@ -907,11 +907,53 @@ class PengajuanController extends Controller
     }
 
 
+    /**
+     * Alasan SPPD tidak boleh diubah lagi, atau null bila boleh. Mengubah SPPD membuat ulang baris tujuan (id tujuan berganti), padahal extend, Hotel 30%,
+     * tiket Umum, termin uang muka Keuangan, dan realisasi terikat ke id tujuan; juga trigger update SPPD membangun ulang seluruh langkah approval.
+     * Jadi SPPD yang sudah approved hanya boleh diubah sebelum ada satu pun proses turunan tersebut.
+     */
+    private function alasanTidakBisaDiubah(int $idSppd): ?string
+    {
+        $db = DB::connection('mysql4');
+        if (Realisasi::where('id_sppd', $idSppd)->exists()) {
+            return 'SPPD ini sudah punya realisasi sehingga tidak bisa diubah lagi.';
+        }
+        $idTujuan = TujuanSppd::where('id_sppd', $idSppd)->pluck('id');
+        if ($idTujuan->isNotEmpty()) {
+            if ($db->table('ekstends')->whereIn('id_tujuan', $idTujuan)->when(EkstendProses::adaNoUrut(), fn ($q) => $q->whereNull('dibatalkan_at'))->exists()) {
+                return 'SPPD ini sudah punya extend sehingga tidak bisa diubah (extend akan hilang). Batalkan extend terlebih dulu lewat menu Batalkan Extend, lalu ubah.';
+            }
+            if ($db->table('tigapuluhs')->whereIn('id_tujuan', $idTujuan)->exists()) {
+                return 'SPPD ini sudah mengajukan Hotel 30% sehingga tidak bisa diubah.';
+            }
+        }
+        $row = ListSppdRingan::where('id', $idSppd)->first();
+        if (Proses::where('id_sppd', $idSppd)->where('as', 'umum')->exists() || ProsesTiket::where('id_sppd', $idSppd)->exists() || ($row && (int) $row->by_umum === 1)) {
+            return 'Divisi Umum sudah memproses tiket SPPD ini sehingga tidak bisa diubah.';
+        }
+        if ($row && $this->keuanganSudahMemproses($idSppd, $row)) {
+            return 'Divisi Keuangan sudah memproses uang muka SPPD ini sehingga tidak bisa diubah.';
+        }
+
+        return null;
+    }
+
+    /** dipakai layar sebelum form edit dibuka: apakah SPPD ini masih boleh diubah, dan alasannya bila tidak */
+    public function bisaDiubah($id)
+    {
+        $alasan = $this->alasanTidakBisaDiubah((int) $id);
+
+        return new PostResource(true, 'bisa diubah', ['bisa' => $alasan === null, 'alasan' => $alasan]);
+    }
+
     function updatePengajuan(Request $request, $id)
     {
         $sppd = Sppd::find($id);
         if ($tolak = $this->tolakBilaVoid($sppd)) {
             return $tolak;
+        }
+        if ($alasan = $this->alasanTidakBisaDiubah((int) $id)) {
+            return response()->json(['success' => false, 'message' => $alasan], 422);
         }
 
         if ($galat = $this->galatNegara($request->tujuan_sppd)) {

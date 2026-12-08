@@ -140,6 +140,7 @@ Route::controller(PengajuanController::class)->group(function(){
      Route::post('sppd/pengajuan/termin/bukti', 'uploadBuktiTermin')->middleware("role:KeuanganSppd");
      Route::get('sppd/pengajuan/{id}/dokumen-keuangan', 'dataDokumenKeuangan')->middleware("role:KeuanganSppd");
      Route::get('sppd/kurs', 'kursBi')->middleware("role:KeuanganSppd");
+     Route::get('sppd/pengajuan/{id}/bisa-diubah', 'bisaDiubah')->middleware("role:Employee");
      Route::post('sppd/pengajuan/{id}/kurs-voucher', 'catatKursVoucher')->middleware("role:KeuanganSppd");
      Route::post('sppd/pengajuan/termin/aktual', 'terminDiAktual')->middleware("role:KeuanganSppd");
      Route::post('sppd/pengajuan/{id}/void', 'void')->middleware("role:Employee");
