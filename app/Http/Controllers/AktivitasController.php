@@ -22,6 +22,7 @@ class AktivitasController extends Controller
             'events.*.waktu' => 'nullable|date',
         ]);
         $sekarang = now();
+        $superAdmin = in_array('SuperAdmin', (array) (auth()->user()->roles ?? []), true);
         foreach ($d['events'] as $e) {
             // waktu dari browser hanya dipakai bila wajar (satu hari terakhir, tidak di masa depan); selain itu waktu server
             $waktu = $sekarang;
@@ -34,6 +35,10 @@ class AktivitasController extends Controller
             // buang query dan hash dari jalur (bisa memuat token tautan)
             $path = isset($e['path']) ? preg_replace('/[?#].*$/', '', (string) $e['path']) : null;
             $segmen = $path ? explode('/', trim($path, '/')) : [];
+            // SuperAdmin membuka Setting > Lokasi User atau Alischa (riwayat): tidak dicatat (halaman Setting lain dan aktivitas lain tetap dicatat)
+            if ($e['jenis'] === 'menu' && $path && $superAdmin && preg_match('#^/setting/(lokasi|agen-ai)(/|$)#', $path)) {
+                continue;
+            }
             LogAktivitas::catat($e['jenis'], $request, [
                 'modul' => $segmen[0] ?? null,
                 'deskripsi' => $e['judul'] ?? null,

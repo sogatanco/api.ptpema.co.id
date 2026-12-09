@@ -19,5 +19,8 @@ return [
         'api/chat/*',
         'dapi/aktivitas/*',
         'dapi/ai/*',
+        // Setting > Lokasi User dan riwayat Alischa (dapi/ai/* di atas) tidak dicatat; halaman Setting lain tetap dicatat
+        'api/pengaturan/lokasi-user',
+        'api/pengaturan/lokasi-user/*',
     ],
 ];
