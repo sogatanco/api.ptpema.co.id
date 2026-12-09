@@ -282,6 +282,7 @@ class PengajuanController extends Controller
                 ->orWhere('by_umum', 1)->orWhere(fn ($w) => $this->perluTiketQuery($w, false));
             $data1 = ListSppdRingan::where('uangmuka', 0)->where($siapKeuangan)->where('current_status', 'signed')->whereNotIn('id', $voidIds)->get();
 
+
             $data1 = $data1->map(function ($d1) {
                 $d1->type_proses = 'uangmuka';
                 $d1array = $d1->toArray();
