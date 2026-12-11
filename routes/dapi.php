@@ -60,9 +60,11 @@ Route::controller(InvController::class)->group(function () {
      Route::post('inven/update', 'updateAsset')->middleware("role:PicAsset");
      Route::post('inven/child/update', 'uChild')->middleware("role:PicAsset");
      Route::get('inven', 'index')->middleware("role:PicAsset");
-     Route::get('inven/{id}', 'show');
+     Route::get('inven/scan/{id}', 'scan')->whereNumber('id')->middleware("role:Employee"); // tujuan QR label (wajib login)
+     Route::get('inven/{id}', 'show')->whereNumber('id')->middleware("role:Employee");
      Route::post('inven/child/del', 'deleteChild')->middleware("role:PicAsset");
      Route::post('inven/child/add', 'addChild')->middleware("role:PicAsset");
+     Route::post('inven/child/jadikan', 'jadikanChild')->middleware("role:PicAsset");
      Route::post('inven/update/image', 'changeImage')->middleware("role:PicAsset");
      Route::get('inv/onme', 'getAssetOnMe')->middleware("role:Employee");
      Route::post('inv/rservice', 'requestService')->middleware("role:Employee");
@@ -70,6 +72,41 @@ Route::controller(InvController::class)->group(function () {
      Route::post('inven/service/update', 'updateStatus')->middleware("role:PicAsset");
      Route::post('inven/service/upload', 'uploadBukti')->middleware("role:PicAsset");
      Route::post('inven/service/done', 'doneService')->middleware("role:PicAsset");
+});
+
+// berita acara serah terima / serah kembali aset
+Route::controller(\App\Http\Controllers\Asset\SerahTerimaController::class)->middleware("role:PicAsset")->group(function () {
+     Route::get('inven/{id}/serah-terima', 'daftar')->whereNumber('id');
+     Route::post('inven/serah-terima', 'simpan');
+     Route::get('inven/mengetahui', 'mengetahui');
+     Route::post('inven/serah-terima/{id}/berkas', 'unggah')->whereNumber('id');
+     Route::post('inven/serah-terima/{id}/hapus', 'hapus')->whereNumber('id');
+     Route::get('inven/jabatan/{employeId}', 'jabatanKaryawan')->where('employeId', '[A-Za-z0-9]+');
+});
+
+// fitur tambahan menu Asset: riwayat, ubah massal, status & arsip, impor, stock opname, denah kantor
+Route::controller(\App\Http\Controllers\Asset\InvTambahanController::class)->group(function () {
+     Route::get('inven/dashboard', 'dashboard')->middleware("role:Employee");
+     Route::get('inven/{id}/riwayat', 'riwayat')->whereNumber('id')->middleware("role:PicAsset");
+     Route::post('inven/bulk-update', 'ubahMassal')->middleware("role:PicAsset");
+     Route::post('inven/status', 'ubahStatus')->middleware("role:PicAsset");
+     Route::get('inven/arsip', 'arsip')->middleware("role:PicAsset");
+     Route::post('inven/restore', 'pulihkan')->middleware("role:PicAsset");
+     Route::post('inven/import', 'impor')->middleware(["role:PicAsset", "throttle:20,1"]);
+
+     Route::get('inven/opname', 'opnameDaftar')->middleware("role:PicAsset");
+     Route::post('inven/opname', 'opnameBuat')->middleware("role:PicAsset");
+     Route::get('inven/opname/{id}', 'opnameDetail')->whereNumber('id')->middleware("role:PicAsset");
+     Route::post('inven/opname/{id}/cek', 'opnameCek')->whereNumber('id')->middleware("role:PicAsset");
+     Route::post('inven/opname/{id}/tutup', 'opnameTutup')->whereNumber('id')->middleware("role:PicAsset");
+
+     Route::get('inven/denah', 'denahDaftar')->middleware("role:Employee");
+     Route::get('inven/denah/unit', 'denahUnit')->middleware("role:PicAsset");
+     Route::get('inven/denah/{id}', 'denahDetail')->whereNumber('id')->middleware("role:Employee");
+     Route::post('inven/denah/add', 'denahTambah')->middleware("role:PicAsset");
+     Route::post('inven/denah/delete', 'denahHapus')->middleware("role:PicAsset");
+     Route::post('inven/denah/tag', 'denahTandai')->middleware("role:PicAsset");
+     Route::post('inven/denah/untag', 'denahLepas')->middleware("role:PicAsset");
 });
 
 // vendor admin & viewer
